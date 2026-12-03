@@ -27,6 +27,9 @@ object Replies {
     private const val MAX_CHATS = 8
     private const val NAME_MAX = 24
     private const val TEXT_MAX = 96
+    /** The longest message kept whole on the watch; what follows the first TEXT_MAX bytes goes in `r1M` pieces (CHUNK each). */
+    private const val FULL_MAX = 150
+    private const val CHUNK = 100
     private const val FOCUS_TIMEOUT_MS = 9_000L
     private val QUICK = listOf("Ok", "On my way", "Thanks!")
 
@@ -35,11 +38,29 @@ object Replies {
         var intent: PendingIntent, var inputs: Array<RemoteInput>,
         var msgs: List<Pair<String, Long>> = emptyList(), var fresh: List<Pair<String, Long>> = emptyList(),
         var preserveUntil: Long = 0L,
+        var pinned: Boolean = false, // kept in the list: new chats never push it out, and its reply action is kept
+        var aliases: Set<String> = emptySet(), // the other keys this same conversation has come with (see conversationKeys)
     )
+
+    private const val PINS_PREF = "replies_pins"
+
+    private fun pinnedKeys(c: Context): Set<String> =
+        c.getSharedPreferences(PINS_PREF, Context.MODE_PRIVATE).getStringSet("keys", emptySet()) ?: emptySet()
+
+    /** Pins (or unpins) a conversation under all the keys it is known by, so a changed key does not lose the pin. */
+    private fun savePin(c: Context, newKeys: Collection<String>, on: Boolean) {
+        val prefs = c.getSharedPreferences(PINS_PREF, Context.MODE_PRIVATE)
+        val keys = HashSet(prefs.getStringSet("keys", emptySet()) ?: emptySet())
+        if (if (on) keys.addAll(newKeys) else keys.removeAll(newKeys.toSet())) prefs.edit().putStringSet("keys", keys).apply()
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val chats = LinkedHashMap<String, Chat>() // oldest first
     private var open = false
+    /** True while the Watch Replies app runs on the watch. */
+    fun isOpen(): Boolean = open
+    /** True for apps Watch Replies shows itself (chat apps and the ones the user added). */
+    fun handles(pkg: String): Boolean = appOf(pkg) != 0
     private var slot = -1
     private var focusedChatId = 0
     private var focusedChatKey: String? = null
@@ -65,6 +86,9 @@ object Replies {
             "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
             "com.facebook.orca", "com.facebook.mlite" -> "Messenger"
             "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus" -> "Telegram"
+            "com.instagram.android", "com.instagram.barcelona" -> "Instagram"
+            "com.twitter.android", "com.twitter.android.lite" -> "X"
+            "com.discord" -> "Discord"
             else -> ""
         }
         val usefulTitle = title?.takeUnless { appLabel.isNotEmpty() && it.equals(appLabel, ignoreCase = true) }
@@ -76,6 +100,27 @@ object Replies {
             else -> "notification:$notificationKey"
         }
         return "$packageName:$identity"
+    }
+
+    /**
+     * Every stable key one conversation can arrive under. The app does not always post the same fields (a notification
+     * with the shortcut id, then one without; a sender that appears only sometimes), so the key can change from one
+     * message to the next. A pinned chat is recognised by any of these, so it does not lose its pin when that happens.
+     */
+    private fun conversationKeys(sbn: StatusBarNotification, n: Notification): Set<String> {
+        val extras = n.extras
+        val isGroup = extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) == true
+        val explicitConversation = extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val groupTitle = explicitConversation ?: if (isGroup) title else null
+        val last = extras?.getParcelableArray(Notification.EXTRA_MESSAGES)?.lastOrNull() as? Bundle
+        val sender = last?.let { senderIdentity(it) }
+        val shortcut = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) n.shortcutId else null
+        return listOf(
+            conversationKey(sbn.packageName, shortcut, sbn.key, groupTitle, title, sender),
+            conversationKey(sbn.packageName, null, sbn.key, groupTitle, title, sender),
+            conversationKey(sbn.packageName, null, sbn.key, groupTitle, title, null)
+        ).filter { !it.contains(":notification:") }.toSet()
     }
 
     private fun conversationKey(sbn: StatusBarNotification, n: Notification): String {
@@ -95,7 +140,10 @@ object Replies {
         "com.whatsapp", "com.whatsapp.w4b" -> 1
         "com.facebook.orca", "com.facebook.mlite" -> 2
         "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus" -> 3
-        else -> 0
+        "com.instagram.android", "com.instagram.barcelona" -> 4
+        "com.twitter.android", "com.twitter.android.lite" -> 5
+        "com.discord" -> 6
+        else -> if (pkg in RepliesIgnoreConfig.customCache) 7 else 0
     }
 
     fun onPosted(c: Context, sbn: StatusBarNotification) {
@@ -109,6 +157,7 @@ object Replies {
                         // it does not create/reorder a second inbox notification for that same chat.
                         if (focused) packet[2] = 'U'.code.toByte()
                         enqueue(packet)
+                        restOfMessage(ch, body).forEach { enqueue(it) }
                     }
                 }
             }
@@ -132,8 +181,10 @@ object Replies {
             if (open) {
                 clearQueue()
                 enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'C'.code.toByte()))
+                sendLook()
+                sendKeyboards()
                 for (chat in chats.values) {
-                    chat.msgs.takeLast(4).forEach { enqueue(listMessage(chat, it.first, it.second)) }
+                    chat.msgs.takeLast(4).forEach { enqueue(listMessage(chat, it.first, it.second)); restOfMessage(chat, it.first).forEach { p -> enqueue(p) } }
                 }
             }
         }
@@ -141,6 +192,7 @@ object Replies {
 
     /** Takes the notification in as a chat (on the main thread); null if it is not an answerable chat message. */
     private fun loadOne(c: Context, sbn: StatusBarNotification): Chat? {
+        RepliesIgnoreConfig.customs(c)
         val kind = appOf(sbn.packageName)
         if (kind == 0 || RepliesIgnoreConfig.isIgnored(c, sbn.packageName)) return null // WATCHMENU_REPLIES_FILTER_V1
         val n = sbn.notification ?: return null
@@ -156,12 +208,18 @@ object Replies {
             val m = p as? Bundle ?: return@forEach
             val t = m.getCharSequence("text")?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
             val who = senderName(m)
-            val line = if (isGroup && who.isNotBlank() && who != title) "$who: $t" else t
-            all.add(fitUtf8(line, TEXT_MAX) to m.getLong("time", sbn.postTime))
+            // \u0001 = sent by me (shown on my side); \u0002 separates a group sender from the text
+            val line = when {
+                isMine(m, ex) -> "\u0001" + fitUtf8(t, FULL_MAX - 1)
+                isGroup && who.isNotBlank() && who != title -> fitUtf8("$who\u0002$t", FULL_MAX)
+                else -> fitUtf8(t, FULL_MAX)
+            }
+            all.add(line to m.getLong("time", sbn.postTime))
         }
         (msgs?.lastOrNull() as? Bundle)?.let { m ->
             m.getCharSequence("text")?.toString()?.takeIf { it.isNotBlank() }?.let { body = it }
             if (title.isBlank()) title = senderName(m)
+            if (isMine(m, ex)) body = "\u0001$body"
         }
         if (title.isBlank() && body.isBlank()) return null
         val name = fitUtf8(title, NAME_MAX)
@@ -169,8 +227,16 @@ object Replies {
         val inputs = action.remoteInputs ?: return null
         return run {
             app = c.applicationContext
-            val identity = conversationKey(sbn, n)
+            val identity0 = conversationKey(sbn, n)
+            val stable = conversationKeys(sbn, n)
+            val keysNow = stable + identity0
+            // the same conversation under another key (see conversationKeys) is still the same chat, with its pin
+            val sameKey = if (chats.containsKey(identity0)) identity0
+                else chats.values.firstOrNull { ch -> ch.key in keysNow || ch.aliases.any { it in keysNow } }?.key
+            val identity = sameKey ?: identity0
             val old = chats.remove(identity)
+            // every slot is pinned: a chat that is not in the list yet does not come in
+            if (old == null && chats.size >= MAX_CHATS && chats.values.all { it.pinned }) return@run null
             val id = old?.id ?: freeId()
             val now = if (all.isEmpty()) listOf(text to sbn.postTime) else all.takeLast(6)
             // only what the watch has not been given yet: drop the part of the new list it already knows
@@ -179,9 +245,12 @@ object Replies {
             while (k > 0 && known.takeLast(k) != now.take(k).map { it.first }) k--
             val fresh = if (old == null) now else now.drop(k).ifEmpty { if (known.lastOrNull() == now.last().first) emptyList() else listOf(now.last()) }
             val chat = Chat(id, identity, kind, sbn.packageName, name, text, sbn.postTime, action.actionIntent, inputs, now, fresh, old?.preserveUntil ?: 0L) // WATCHMENU_REPLIES_CHAT_PACKAGE_CALL_V1
+            chat.aliases = old?.aliases.orEmpty() + stable
+            chat.pinned = old?.pinned ?: pinnedKeys(c).let { saved -> identity in saved || chat.aliases.any { it in saved } }
+            if (chat.pinned) savePin(c, chat.aliases + identity, true) // also remember any new key it came with
             chats[identity] = chat
             while (chats.size > MAX_CHATS) {
-                val oldest = chats.values.first()
+                val oldest = chats.values.firstOrNull { !it.pinned } ?: break
                 chats.remove(oldest.key)
                 if (open) enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'D'.code.toByte(), oldest.id.toByte()))
             }
@@ -191,6 +260,7 @@ object Replies {
 
     private fun removeIfInactive(identity: String, packageName: String) {
         val current = chats[identity] ?: return
+        if (current.pinned) return // a pinned chat stays when its notification goes
         // Keep the selected thread's stable ID while it is on screen, even if its notification is dismissed.
         // Recheck after the heartbeat timeout so a lost app/session cannot keep the chat forever.
         if (isFocusedChat(current)) {
@@ -206,7 +276,8 @@ object Replies {
             MediaListenerService.instance?.activeNotifications?.any { active ->
                 val activeNotification = active.notification
                 active.packageName == packageName && activeNotification != null &&
-                    conversationKey(active, activeNotification) == identity
+                    (conversationKey(active, activeNotification) == identity ||
+                        conversationKeys(active, activeNotification).let { ks -> current.key in ks || current.aliases.any { it in ks } })
             } == true
         } catch (_: Exception) { false }
         if (stillActive) return
@@ -218,8 +289,11 @@ object Replies {
         if (appOf(sbn.packageName) == 0) return
         val notification = sbn.notification ?: return
         val identity = conversationKey(sbn, notification)
+        val keysNow = conversationKeys(sbn, notification) + identity
+        // the chat may be held under another key of the same conversation
+        val key = chats.values.firstOrNull { ch -> ch.key == identity || ch.key in keysNow || ch.aliases.any { it in keysNow } }?.key ?: identity
         // Updates and replies can dismiss/repost the notification without ending the conversation.
-        handler.postDelayed({ removeIfInactive(identity, sbn.packageName) }, 1500L)
+        handler.postDelayed({ removeIfInactive(key, sbn.packageName) }, 1500L)
     }
 
     private fun freeId(): Int {
@@ -237,6 +311,28 @@ object Replies {
         val legacy = message.getCharSequence("sender")?.toString()?.takeIf { it.isNotBlank() }
         if (legacy != null) return legacy
         return senderPerson(message)?.name?.toString().orEmpty()
+    }
+
+    private val SELF_WORDS = setOf("you", "me", "أنت", "انت", "أنا", "du", "tu", "tú", "vous", "ты", "あなた", "你", "你")
+
+    /** True when this message in a notification was written by the phone's owner (not the other side). */
+    internal fun isMine(m: Bundle, ex: Bundle): Boolean {
+        val legacy = m.getCharSequence("sender")?.toString()?.trim()
+        val person = senderPerson(m)
+        val self: android.app.Person? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            ex.getParcelable<android.app.Person>("android.messagingUser") else null
+        if (person != null && self != null) {
+            val pk = person.key; val sk = self.key
+            if (pk != null && sk != null && pk == sk) return true
+            val pn = person.name?.toString(); val sn = self.name?.toString()
+            if (!pn.isNullOrBlank() && pn == sn && pk == null) return true
+        }
+        val selfName = ex.getCharSequence("android.selfDisplayName")?.toString()?.trim()
+        if (person == null && legacy.isNullOrEmpty()) return true // MessagingStyle: no sender = me
+        val n = (legacy ?: person?.name?.toString())?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (n.isEmpty()) return person == null
+        if (!selfName.isNullOrBlank() && n == selfName.lowercase(Locale.ROOT)) return true
+        return n in SELF_WORDS
     }
 
     private fun senderIdentity(message: Bundle): String {
@@ -301,10 +397,12 @@ object Replies {
     }
 
     private fun closeRepliesApp() {
+        val wasOpen = open
         open = false
         slot = -1
         clearQueue()
         clearFocusedChat()
+        if (wasOpen) WidgetPush.appClosed() // the watch tile may say "none" while chats wait
     }
 
     private fun isFocusedChat(chat: Chat): Boolean {
@@ -315,20 +413,33 @@ object Replies {
     }
 
     fun onEvent(s: Int, d: ByteArray) {
+        // the watch microphone: about 33 of these a second, so no log line each
+        if (d.size >= 7 && d[2].toInt() == 'a'.code) {
+            PhoneDictationService.audio(d[3].toInt() and 0xFF, d.copyOfRange(4, d.size))
+            return
+        }
         AppLogger.log("Replies", "from watch: ${d.size} bytes, kind ${d[2].toInt().toChar()}")
         when (d[2].toInt().toChar()) {
             'h' -> handler.post { hello(s) }
             'x' -> if (d.size >= 5) { val copy = d.copyOf(); handler.post { reply(copy) } }
             'm' -> {
-                val language = if (d.size >= 4 && d[3].toInt().toChar() == 'a') "ar-EG" else "en-US"
+                val language = when (if (d.size >= 4) d[3].toInt().toChar() else 'e') { 'a' -> "ar-EG"; 'h' -> "hi-IN"; 't' -> "test"; else -> "en-US" }
                 if (app != null || MediaListenerService.instance != null) PhoneDictationService.toggle(language, app ?: MediaListenerService.instance?.applicationContext) else voiceStatus(2)
             }
             'f' -> if (d.size >= 4) handler.post { setFocusedChat(s, d[3].toInt() and 0xFF) }
             'z' -> handler.post { closeRepliesApp() }
+            'p' -> if (d.size >= 5) { val id = d[3].toInt() and 0xFF; val on = d[4].toInt() != 0; handler.post { setPinned(id, on) } }
         }
     }
 
     /** State: 0 ready, 1 listening, 2 error. */
+    private fun setPinned(id: Int, on: Boolean) {
+        val chat = chats.values.firstOrNull { it.id == id } ?: return
+        chat.pinned = on
+        app?.let { savePin(it, chat.aliases + chat.key, on) }
+        AppLogger.log("Replies", "${if (on) "pinned" else "unpinned"} ${chat.name}")
+    }
+
     fun voiceStatus(state: Int) {
         handler.post {
             if (open) enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'S'.code.toByte(), state.coerceIn(0, 2).toByte()))
@@ -362,6 +473,20 @@ object Replies {
     private var inFlight: ByteArray? = null
     private var tries = 0
     private val timeout = Runnable { onTimeout() }
+
+    /** Tells the watch which two keyboards Space switches between (see RepliesIgnoreConfig.kb1). */
+    fun sendKeyboards() {
+        MediaListenerService.instance?.applicationContext?.let { RepliesIgnoreConfig.loadKeyboards(it) }
+        enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'K'.code.toByte(),
+            RepliesIgnoreConfig.kb1.toByte(), RepliesIgnoreConfig.kb2.toByte()))
+    }
+
+    /** Tells the watch how big to draw text and bubbles (percent). */
+    fun sendLook() {
+        MediaListenerService.instance?.applicationContext?.let { if (RepliesIgnoreConfig.lookText == 100 && RepliesIgnoreConfig.lookBubble == 100) RepliesIgnoreConfig.loadLook(it) }
+        enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'W'.code.toByte(),
+            RepliesIgnoreConfig.lookText.toByte(), RepliesIgnoreConfig.lookBubble.toByte()))
+    }
 
     private fun enqueue(m: ByteArray) {
         queue.addLast(m)
@@ -419,21 +544,34 @@ object Replies {
         // chats whose notifications came before this process listened are still on the phone: take them in
         try { MediaListenerService.instance?.let { l -> l.activeNotifications?.sortedBy { it.postTime }?.forEach { loadOne(l.applicationContext, it) } } } catch (e: Exception) { AppLogger.logError("Replies", "active", e) }
         enqueue(byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'C'.code.toByte()))
+                sendLook()
+                sendKeyboards()
         val bytes = ArrayList<Byte>()
         bytes.addAll(listOf('r'.code.toByte(), '1'.code.toByte(), 'Q'.code.toByte(), QUICK.size.toByte()))
         val mine = app?.let { c -> NotificationForwarder.quickReplies(c).map { fitUtf8(it, 24) }.filter { it.isNotBlank() }.take(3) }.orEmpty().ifEmpty { QUICK }
         bytes[3] = mine.size.toByte()
         for (t in mine) { val b = t.toByteArray(); bytes.add(b.size.toByte()); bytes.addAll(b.toList()) }
         enqueue(bytes.toByteArray())
-        for (c in chats.values) c.msgs.takeLast(4).forEach { enqueue(listMessage(c, it.first, it.second)) }
+        for (c in chats.values) c.msgs.takeLast(4).forEach { enqueue(listMessage(c, it.first, it.second)); restOfMessage(c, it.first).forEach { p -> enqueue(p) } }
     }
 
     private fun listMessage(c: Chat, msg: String = c.text, at: Long = c.at): ByteArray {
         val cal = Calendar.getInstance().apply { timeInMillis = at }
         val name = c.name.toByteArray(Charsets.UTF_8)
-        val text = msg.toByteArray(Charsets.UTF_8)
-        return byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'L'.code.toByte(), c.id.toByte(), c.app.toByte(),
+        val text = fitUtf8(msg, TEXT_MAX).toByteArray(Charsets.UTF_8) // the first part; the rest follows in r1M pieces
+        return byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'L'.code.toByte(), c.id.toByte(), (c.app or (if (c.pinned) 0x80 else 0)).toByte(),
             cal.get(Calendar.HOUR_OF_DAY).toByte(), cal.get(Calendar.MINUTE).toByte(), name.size.toByte()) + name + text
+    }
+
+    /** What follows [listMessage] for a message longer than its first TEXT_MAX bytes: the whole message in `r1M` pieces. */
+    private fun restOfMessage(c: Chat, msg: String): List<ByteArray> {
+        val all = msg.toByteArray(Charsets.UTF_8)
+        if (all.size <= fitUtf8(msg, TEXT_MAX).toByteArray(Charsets.UTF_8).size) return emptyList()
+        val n = (all.size + CHUNK - 1) / CHUNK
+        return (0 until n).map { i ->
+            val part = all.copyOfRange(i * CHUNK, minOf((i + 1) * CHUNK, all.size))
+            byteArrayOf('r'.code.toByte(), '1'.code.toByte(), 'M'.code.toByte(), c.id.toByte(), ((i and 15) or (if (i == n - 1) 0x80 else 0)).toByte()) + part
+        }
     }
 
     private val pieces = HashMap<Int, ByteArray>() // chat id -> text so far

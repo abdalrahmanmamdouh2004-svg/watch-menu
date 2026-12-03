@@ -1,6 +1,16 @@
 package com.example
 
 import androidx.compose.foundation.background
+import android.app.Activity
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,14 +59,16 @@ import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 
 object NColors {
-    val Bg = Color(0xFF000000)
-    val Card = Color(0xFF161618)
-    val CardHi = Color(0xFF262629)
-    val Line = Color(0xFF303033)
-    val Text = Color(0xFFFFFFFF)
-    val Dim = Color(0xFF8E8E93)
-    val Red = Color(0xFFD71921)
-    val Green = Color(0xFF6FD08C)
+    val Bg: Color get() = Appearance.palette.bg
+    val Card: Color get() = Appearance.palette.card
+    val CardHi: Color get() = Appearance.palette.cardHi
+    val Row: Color get() = Appearance.palette.row
+    val Line: Color get() = Appearance.palette.line
+    val Text: Color get() = Appearance.palette.text
+    val Dim: Color get() = Appearance.palette.dim
+    val Red: Color get() = Appearance.palette.accent
+    val OnRed: Color get() = Appearance.palette.onAccent
+    val Green: Color get() = Appearance.palette.green
 }
 
 // Font roles live here: change one line to swap a font everywhere.
@@ -85,20 +97,48 @@ fun NothingTheme(content: @Composable () -> Unit) {
         labelMedium = base.labelMedium.copy(fontFamily = NType),
         labelSmall = base.labelSmall.copy(fontFamily = NType)
     )
+    val context = LocalContext.current
+    remember { Appearance.load(context) }
+    val systemDark = isSystemInDarkTheme()
+    val palette = remember(Appearance.mode, systemDark, LocalConfiguration.current) {
+        Appearance.paletteFor(context, Appearance.mode, systemDark)
+    }
+    Appearance.palette = palette
+    val view = LocalView.current
+    SideEffect {
+        (view.context as? Activity)?.window?.let { window ->
+            val bars = WindowCompat.getInsetsController(window, view)
+            bars.isAppearanceLightStatusBars = palette.isLight
+            bars.isAppearanceLightNavigationBars = palette.isLight
+        }
+    }
+    val baseScheme = if (palette.isLight) lightColorScheme() else darkColorScheme()
     MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = NColors.Red,
-            onPrimary = Color.White,
-            background = NColors.Bg,
-            onBackground = Color.White,
-            surface = NColors.Card,
-            onSurface = Color.White,
-            surfaceVariant = NColors.CardHi,
-            onSurfaceVariant = NColors.Dim,
-            outline = NColors.Line
+        colorScheme = baseScheme.copy(
+            primary = palette.accent,
+            onPrimary = palette.onAccent,
+            secondaryContainer = palette.cardHi,
+            onSecondaryContainer = palette.text,
+            background = palette.bg,
+            onBackground = palette.text,
+            surface = palette.card,
+            onSurface = palette.text,
+            surfaceVariant = palette.cardHi,
+            onSurfaceVariant = palette.dim,
+            surfaceContainerLowest = palette.card,
+            surfaceContainerLow = palette.card,
+            surfaceContainer = palette.card,
+            surfaceContainerHigh = palette.card,
+            surfaceContainerHighest = palette.cardHi,
+            outline = palette.line,
+            outlineVariant = palette.line
         ),
         typography = typography,
-        content = { androidx.compose.material3.ProvideTextStyle(typography.bodyMedium, content) }
+        content = {
+            androidx.compose.material3.ProvideTextStyle(typography.bodyMedium) {
+                CompositionLocalProvider(LocalContentColor provides palette.text, content = content)
+            }
+        }
     )
 }
 
@@ -149,7 +189,7 @@ fun NButton(
         shape = RoundedCornerShape(50),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (primary) NColors.Red else NColors.CardHi,
-            contentColor = Color.White,
+            contentColor = if (primary) NColors.OnRed else NColors.Text,
             disabledContainerColor = NColors.Card,
             disabledContentColor = NColors.Dim
         )
@@ -177,8 +217,8 @@ fun NField(
         modifier = modifier.fillMaxWidth(),
         trailingIcon = trailing,
         colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
+            focusedTextColor = NColors.Text,
+            unfocusedTextColor = NColors.Text,
             focusedBorderColor = NColors.Red,
             unfocusedBorderColor = NColors.Line,
             focusedLabelColor = NColors.Red,
@@ -204,7 +244,7 @@ fun NCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
 
 @Composable
 fun nSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = Color.White,
+    checkedThumbColor = NColors.OnRed,
     checkedTrackColor = NColors.Red,
     uncheckedThumbColor = NColors.Dim,
     uncheckedTrackColor = NColors.CardHi,
@@ -215,7 +255,7 @@ fun nSwitchColors() = SwitchDefaults.colors(
 fun nCheckboxColors() = CheckboxDefaults.colors(
     checkedColor = NColors.Red,
     uncheckedColor = NColors.Dim,
-    checkmarkColor = Color.White
+    checkmarkColor = NColors.OnRed
 )
 
 /**

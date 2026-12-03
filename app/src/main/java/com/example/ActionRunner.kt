@@ -26,7 +26,6 @@ object ActionRunner {
     /** Podcasts use the saved RSS episode queue; platform search is only a fallback. */
     private suspend fun runPodcast(context: Context, item: MenuItem): String {
         val pkg = when {
-            item.value.contains("open.spotify.com") || item.podcastCurrentUrl.contains("open.spotify.com") || item.podcastPlayerHint.contains("open.spotify.com") -> "com.spotify.music"
             // A music.youtube.com share link explicitly means the user wants YouTube Music;
             // don't let the app-wide preferred player override that choice.
             item.value.contains("music.youtube.com", true) || item.podcastCurrentUrl.contains("music.youtube.com", true) || item.podcastPlayerHint.contains("music.youtube.com", true) -> "com.google.android.apps.youtube.music"
@@ -62,7 +61,6 @@ object ActionRunner {
             // A song from another player must not keep playing under the podcast.
             sessions.filter {
                 it.packageName != pkg && it.packageName != context.packageName &&
-                    !MediaMenuConfig.isIgnored(context, it.packageName) &&
                     it.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING
             }.forEach {
                 AppLogger.log("Action", "Pausing ${it.packageName} before the podcast")
@@ -89,7 +87,8 @@ object ActionRunner {
         // wakes it up, and opening a link is last because Android blocks that from the background (it still
         // reports "sent"), which is why a podcast started from the watch used to do nothing.
         var last = "FAIL: no episode link or name to play"
-        for (label in listOf("SESSION URI", "SESSION SEARCH", "BROWSER SEARCH", "OPEN LINK")) {
+        val ladder = listOf("SESSION URI", "SESSION SEARCH", "BROWSER SEARCH", "OPEN LINK")
+        for (label in ladder) {
             val r = when (label) {
                 "SESSION URI" -> if (episodeUrl.isBlank()) continue else TestEngine.playFromUri(context, pkg, episodeUrl)
                 "SESSION SEARCH" -> if (query.isBlank()) continue else TestEngine.playFromSearch(context, pkg, query)

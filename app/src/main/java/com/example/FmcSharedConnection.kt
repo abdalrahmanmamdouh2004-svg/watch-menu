@@ -38,6 +38,62 @@ object FmcSharedConnection {
     private var connectJob: Job? = null
     private val pingQueued = AtomicBoolean(false)
     private val appListQueued = AtomicBoolean(false)
+    private val appsLock = Mutex()
+    private class AppsRead(val session: FmcKSession, val at: Long, val apps: List<FmcInstalledPackage>)
+    @Volatile private var appsRead: AppsRead? = null
+
+    /** Watch app messages leave one at a time in the order given, so a picture's pieces cannot overtake each other. */
+    private class Outgoing(val session: FmcKSession, val data: ByteArray)
+    private val outbox = kotlinx.coroutines.channels.Channel<Outgoing>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    private val unsent = java.util.concurrent.atomic.AtomicInteger()
+
+    init {
+        scope.launch {
+            for (m in outbox) {
+                if (session === m.session) {
+                    try {
+                        m.session.send(m.data)
+                        // Reuse the existing phone-side ACK routing: it already distinguishes Music from Replies.
+                        WatchApp.onAck(byteArrayOf(0))
+                    } catch (e: Exception) {
+                        AppLogger.log("FMCShared", "App message failed: ${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+                unsent.decrementAndGet()
+            }
+        }
+    }
+
+    /** Set by the Disconnect button: stay off the watch until Connect is pressed. */
+    @Volatile var autoPaused = false
+    private var autoJob: Job? = null
+
+    /** Until [stopKeeping], connects to the watch Nothing X holds, and again whenever the link is lost. */
+    fun keepConnected(context: Context) {
+        val app = context.applicationContext
+        autoJob?.cancel()
+        autoJob = scope.launch {
+            while (true) {
+                if (!autoPaused && !connecting && !isConnected() && WatchLink.hasPermission()) {
+                    val saved = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("addr", "")
+                    val found = connectedNothingXWatches(app)
+                    val watch = found.firstOrNull { it.second == saved } ?: found.firstOrNull()
+                    if (watch == null) {
+                        WatchLinkState.status.value = "Connect your watch in Nothing X"
+                    } else {
+                        setSelected(app, true)
+                        connect(app, watch.second, watch.first)
+                    }
+                }
+                kotlinx.coroutines.delay(5_000L)
+            }
+        }
+    }
+
+    fun stopKeeping() { autoJob?.cancel() }
+
+    /** True while a watch app message is still on its way, so sending it a second time would only queue behind it. */
+    fun isSending(): Boolean = unsent.get() > 0
 
     fun isSelected(context: Context): Boolean =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SHARED, false)
@@ -49,6 +105,9 @@ object FmcSharedConnection {
 
     fun isConnected(): Boolean = session != null && WatchLinkState.connected.value
 
+    /** The live K session, or null when the watch is not connected. */
+    internal fun activeSession(): FmcKSession? = if (WatchLinkState.connected.value) session else null
+
     /**
      * True once the watch pushed an app message on its own (the stub's "kick"), i.e. not as the answer to a PING.
      * Then the phone doesn't need to poll fast for Watch Remote, which keeps the BLE link free for the presses.
@@ -56,6 +115,7 @@ object FmcSharedConnection {
     @Volatile var pushSeen = false
         private set
     @Volatile private var lastPingAt = 0L
+    @Volatile private var appContext: Context? = null
 
     /** Asks Android for the short BLE connection interval (HIGH) or back to BALANCED. Safe to call any time. */
     fun setFastLink(fast: Boolean) { transport?.setPriority(fast) }
@@ -99,6 +159,8 @@ object FmcSharedConnection {
                     }
                 }
                 newTransport.connect()
+                // short interval while the session opens and the app list is read
+                newTransport.setPriority(true)
                 val newSession = FmcKSession.open(newTransport)
                 transport = newTransport
                 session = newSession
@@ -113,7 +175,15 @@ object FmcSharedConnection {
                 WatchLinkState.connected.value = true
                 WatchLinkState.status.value = "CMF Watch Pro 2 is connected" // WATCHMENU_FMC_CONNECTED_STATUS_V1
                 AppLogger.log("FMCShared", "K session registered; running slot=${state.first}, flags=${state.second}")
+                // the apps seen on this watch last time show at once; the watch is then read to confirm them
+                WatchInstalledApps.remembered(
+                    context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .getStringSet("apps_$address", emptySet()).orEmpty()
+                )
+                appContext = context.applicationContext
+                refreshInstalledApps()
                 WatchApp.onPing(byteArrayOf(0, state.first.toByte(), state.second.toByte()))
+                WidgetPush.sessionChanged() // send the Watch Replies widget text now that the watch is here
 
                 eventsJob?.cancel()
                 eventsJob = scope.launch {
@@ -189,15 +259,8 @@ object FmcSharedConnection {
         return when (opcode) {
             0x90A5 -> {
                 val data = if (payload.firstOrNull() == 0xFF.toByte()) payload.copyOfRange(1, payload.size) else payload.copyOf()
-                scope.launch {
-                    try {
-                        active.send(data)
-                        // Reuse the existing phone-side ACK routing: it already distinguishes Music from Replies.
-                        WatchApp.onAck(byteArrayOf(0))
-                    } catch (e: Exception) {
-                        AppLogger.log("FMCShared", "App message failed: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                }
+                unsent.incrementAndGet()
+                outbox.trySend(Outgoing(active, data))
                 true
             }
             0x90A7 -> {
@@ -222,21 +285,46 @@ object FmcSharedConnection {
         }
     }
 
+    /**
+     * The watch's installed apps. Callers share one read: a result younger than [maxAgeMs] is reused, and
+     * [onFound] hears of each app as soon as its slot has been read.
+     */
+    internal suspend fun installedApps(
+        active: FmcKSession, maxAgeMs: Long, onFound: (FmcInstalledPackage) -> Unit = {}
+    ): List<FmcInstalledPackage> = appsLock.withLock {
+        appsRead?.takeIf { it.session === active && System.currentTimeMillis() - it.at < maxAgeMs }?.apps
+            ?: active.listInstalledApps(onFound).also { appsRead = AppsRead(active, System.currentTimeMillis(), it) }
+    }
+
     /** Refresh the read-only list of installed WP2 apps for the phone Home screen. */
     fun refreshInstalledApps() {
         val active = session ?: return
         if (!appListQueued.compareAndSet(false, true)) return
         scope.launch {
             try {
-                val installed = active.listInstalledApps()
-                if (session === active) {
-                    WatchInstalledApps.update(installed)
-                    AppLogger.log("FMCShared", "Read ${installed.size} installed WP2 app(s); owned=${WatchInstalledApps.installedIds.value.joinToString()}")
+                var tries = 0
+                while (session === active) {
+                    try {
+                        val installed = installedApps(active, 3_000L) { if (session === active) WatchInstalledApps.found(it) }
+                        if (session === active) {
+                            WatchInstalledApps.update(installed)
+                            val prefs = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            val address = prefs?.getString("addr", "").orEmpty()
+                            prefs?.edit()?.putStringSet("apps_$address", WatchInstalledApps.installedIds.value)?.apply()
+                            AppLogger.log("FMCShared", "Read ${installed.size} installed WP2 app(s); owned=${WatchInstalledApps.installedIds.value.joinToString()}")
+                        }
+                        break
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLogger.logError("FMCShared", "read installed WP2 apps", e)
+                        if (++tries >= 2) break
+                        kotlinx.coroutines.delay(1_000L)
+                    }
                 }
-            } catch (e: Exception) {
-                AppLogger.logError("FMCShared", "read installed WP2 apps", e)
             } finally {
                 appListQueued.set(false)
+                if (!Remote.watchOpen.value && !WatchApp.isBoosted()) setFastLink(false)
             }
         }
     }

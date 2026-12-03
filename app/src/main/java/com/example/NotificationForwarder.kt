@@ -172,7 +172,11 @@ object NotificationForwarder {
                 while (lastSeen.size > 200) lastSeen.remove(lastSeen.keys.first())
             }
             QuickReply.remember(sbn)
-            // WATCHMENU_NOTIFICATIONS_LEFT_TO_NOTHING_X: Watch Replies has its own app channel.
+            // While the Watch Replies app runs, the watch stops showing the phone's other notifications by itself:
+            // send everything that is not a chat of Watch Replies ourselves, so only the chats stay with that app.
+            if (Replies.isOpen() && !Replies.handles(pkg)) {
+                send(payload(iconFor(pkg), sbn.postTime / 1000, title, body))
+            }
         } catch (e: Exception) {
             AppLogger.logError("Notify", "onPosted", e)
         }

@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -34,7 +33,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Nothing X look: dotted arrows, grouped rounded rows, plain icons, no helper text. */
-private val RowBg = Color(0xFF1C1C1E)
 
 @Composable
 fun DottedBack(onClick: () -> Unit) {
@@ -45,7 +43,7 @@ fun DottedBack(onClick: () -> Unit) {
 
 @Composable
 fun DottedChevron() {
-    Text(">", color = Color(0xFFBDBDBD), fontFamily = NDot, fontSize = 18.sp)
+    Text(">", color = NColors.Dim, fontFamily = NDot, fontSize = 18.sp)
 }
 
 @Composable
@@ -89,7 +87,7 @@ fun SGroup(vararg rows: @Composable () -> Unit) {
                 topStart = if (i == 0) big else small, topEnd = if (i == 0) big else small,
                 bottomStart = if (i == rows.lastIndex) big else small, bottomEnd = if (i == rows.lastIndex) big else small
             )
-            Box(Modifier.fillMaxWidth().background(RowBg, shape)) { row() }
+            Box(Modifier.fillMaxWidth().background(NColors.Row, shape)) { row() }
         }
     }
 }
@@ -114,7 +112,7 @@ fun SRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
+            Icon(icon, null, tint = NColors.Text, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(14.dp))
         }
         Text(label, color = NColors.Text, fontFamily = labelFont, fontSize = labelSize, lineHeight = 22.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

@@ -35,6 +35,7 @@ class MediaListenerService : NotificationListenerService() {
         instance = this
         MediaMenuService.instance?.reattachObservers()
         AppLogger.log("MediaListener", "Listener connected. MediaSessionManager.getActiveSessions is now authorized.")
+        WidgetPush.schedule()
     }
 
     override fun onListenerDisconnected() {
@@ -48,10 +49,14 @@ class MediaListenerService : NotificationListenerService() {
         if (sbn != null) {
             NotificationForwarder.onPosted(applicationContext, sbn)
             Replies.onPosted(applicationContext, sbn)
+            WidgetPush.schedule()
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn != null) Replies.onRemoved(sbn)
+        if (sbn != null) {
+            Replies.onRemoved(sbn)
+            WidgetPush.schedule()
+        }
     }
 }

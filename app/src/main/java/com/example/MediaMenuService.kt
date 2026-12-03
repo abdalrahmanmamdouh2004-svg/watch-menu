@@ -54,8 +54,6 @@ object MediaMenuState {
     val learning = MutableStateFlow(false)
     /** What the app currently sees playing on the phone, for the Watch screen. */
     val phoneMusic = MutableStateFlow("not checked yet")
-    /** Packages that currently have a media session (except ours), for the ignore list. */
-    val seenPlayers = MutableStateFlow<List<String>>(emptyList())
 }
 
 
@@ -68,6 +66,8 @@ data class WatchAppMediaSnapshot(
     val durationMs: Long,
     val artwork: Bitmap?,
     val artworkUri: String?,
+    val shareUrl: String = "",
+    val packageName: String = "",
 )
 
 /** Simple persisted settings. */
@@ -78,8 +78,6 @@ object MediaMenuConfig {
     const val DEFAULT_ENTER = "PAUSE,PREV,PLAY,NEXT"
     const val DEFAULT_EXIT = "NEXT,PREV,NEXT,PREV"
     const val DEFAULT_SWITCH = "PAUSE,PLAY,PAUSE"
-    const val DEFAULT_IGNORED = ""
-    private val OLD_DEFAULTS = setOf("org.kde.kdeconnect_tf", "org.kde.kdeconnect_tp")
 
     fun targetPackage(c: Context): String =
         p(c).getString("pkg", "app.revanced.android.apps.youtube.music") ?: "app.revanced.android.apps.youtube.music"
@@ -116,16 +114,6 @@ object MediaMenuConfig {
     fun switchText(c: Context): String = p(c).getString("switch_passcode", DEFAULT_SWITCH) ?: DEFAULT_SWITCH
     fun setSwitchText(c: Context, v: String) = p(c).edit().putString("switch_passcode", v).apply()
     fun switchSeq(c: Context): List<String> = parseSeq(switchText(c))
-
-    fun ignoredApps(c: Context): Set<String> =
-        (p(c).getString("ignored_apps", DEFAULT_IGNORED) ?: DEFAULT_IGNORED).split(",").map { it.trim() }
-            .filter { it.isNotEmpty() && it !in OLD_DEFAULTS }.toSet()
-    /** Saved at once (commit, not apply) so the list survives the app being closed right after a change. */
-    fun setIgnoredApps(c: Context, v: Set<String>) {
-        p(c).edit().putString("ignored_apps", v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")).commit()
-    }
-    /** True for an app on the ignore list: the watch never reads or controls its media. */
-    fun isIgnored(c: Context, pkg: String): Boolean = pkg in ignoredApps(c)
 
     // Kept so the lab screen still compiles.
     fun passcodeText(c: Context): String = enterText(c)
@@ -349,6 +337,7 @@ class MediaMenuService : Service() {
             connectionSink = { connected -> handler.post { onBleConnectionChanged(connected) } }
         )
         WatchApp.start(applicationContext)
+        FmcSharedConnection.keepConnected(applicationContext)
         attachObservers()
         handler.postDelayed(podcastMonitor, 1200)
         applySessionState()
@@ -371,6 +360,7 @@ class MediaMenuService : Service() {
         handler.removeCallbacks(podcastMonitor)
         try {
             CallsManager.stopListening()
+            FmcSharedConnection.stopKeeping()
             WatchLink.shutdown()
             detachObservers()
             stopSilentAudio()
@@ -1087,7 +1077,7 @@ class MediaMenuService : Service() {
 
     private fun allSessions(): List<MediaController> = try {
         (getSystemService(Context.MEDIA_SESSION_SERVICE) as android.media.session.MediaSessionManager)
-            .getActiveSessions(MediaListenerService.getComponentName(this)).filter { it.packageName != packageName && !MediaMenuConfig.isIgnored(this, it.packageName) }
+            .getActiveSessions(MediaListenerService.getComponentName(this)).filter { it.packageName != packageName }
     } catch (e: Exception) { emptyList() }
 
     private fun activePodcastItem(): MenuItem? {
@@ -1113,7 +1103,7 @@ class MediaMenuService : Service() {
         try {
             val dur = pc.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: item.podcastDurationMs
             val pos = st.position + ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime).coerceAtLeast(0L) * st.playbackSpeed).toLong()
-            if (dur > 0L) savePodcastProgress(item, pos.coerceAtMost(dur), dur)
+            if (dur > 0L && isCurrentEpisode(item, metadataTitle(pc.metadata))) savePodcastProgress(item, pos.coerceAtMost(dur), dur)
             pc.transportControls.pause()
             AppLogger.log("Podcast", "Paused ${item.name} at ${pos / 1000}s for another item")
             return true
@@ -1209,12 +1199,19 @@ class MediaMenuService : Service() {
             if (st != null && st.state == PlaybackState.STATE_PLAYING) {
                 pos += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime).coerceAtLeast(0L) * st.playbackSpeed).toLong()
             }
-            if (dur > 0L) savePodcastProgress(item, pos.coerceAtMost(dur), dur)
+            if (dur > 0L && isCurrentEpisode(item, title)) savePodcastProgress(item, pos.coerceAtMost(dur), dur)
             return title to (if (dur > 0L) hms(dur - pos) else "--:--:--")
         }
         val duration = item.podcastDurationMs
         val remaining = if (duration > 0L) duration - item.podcastPositionMs else 0L
         return (item.episode.ifBlank { item.name }) to (if (duration > 0L) hms(remaining) else "--:--:--")
+    }
+
+    /** True when [title] is the episode the podcast is on, not merely another one of its episodes. */
+    private fun isCurrentEpisode(item: MenuItem, title: String?): Boolean {
+        if (title.isNullOrBlank()) return false
+        val index = PodcastFeed.indexOfTitle(PodcastFeed.decodeEpisodes(item.podcastEpisodes), title, ::titlesMatch)
+        return if (index >= 0) index == item.podcastIndex else titlesMatch(title, item.episode)
     }
 
     private fun savePodcastProgress(item: MenuItem, positionMs: Long, durationMs: Long) {
@@ -1370,7 +1367,7 @@ class MediaMenuService : Service() {
 
             val queue = PodcastFeed.decodeEpisodes(hit.podcastEpisodes)
             val titleKey = norm(title)
-            val matchedIndex = queue.indexOfFirst { episode -> titlesMatch(title, episode.title) }
+            val matchedIndex = PodcastFeed.indexOfTitle(queue, title, ::titlesMatch)
             // Only episodes that are in the loaded list count. Any other song or video is ignored.
             if (matchedIndex < 0) return
             val currentEpisodeUrl = queue.getOrNull(matchedIndex)?.let { it.link.ifBlank { it.audioUrl } }.orEmpty()
@@ -1384,7 +1381,10 @@ class MediaMenuService : Service() {
                         else item.copy(
                             episode = title,
                             podcastIndex = if (matchedIndex >= 0) matchedIndex else item.podcastIndex,
-                            podcastCurrentUrl = currentEpisodeUrl.ifBlank { item.podcastCurrentUrl }
+                            podcastCurrentUrl = currentEpisodeUrl.ifBlank { item.podcastCurrentUrl },
+                            // another episode starts with no saved spot
+                            podcastPositionMs = if (matchedIndex != item.podcastIndex) 0L else item.podcastPositionMs,
+                            podcastDurationMs = if (matchedIndex != item.podcastIndex) 0L else item.podcastDurationMs
                         )
                     })
                 }
@@ -1474,6 +1474,11 @@ class MediaMenuService : Service() {
         val position = if (state.state == PlaybackState.STATE_PLAYING) {
             rawPosition + ((SystemClock.elapsedRealtime() - state.lastPositionUpdateTime).coerceAtLeast(0L) * state.playbackSpeed).toLong()
         } else rawPosition
+        // Keep the spot up to date however the episode was started (watch app, phone or the player itself).
+        val live = state.state == PlaybackState.STATE_PLAYING || state.state == PlaybackState.STATE_PAUSED
+        if (live && duration > 0L && position >= 3_000L && isCurrentEpisode(item, title)) {
+            savePodcastProgress(item, position.coerceAtMost(duration), duration)
+        }
         if (duration > 0L && state.state == PlaybackState.STATE_PLAYING && position >= duration - maxOf(2500L, duration / 100L)) {
             podcastNearEndSeen = true
         }
@@ -1941,11 +1946,7 @@ class MediaMenuService : Service() {
      * controllable when the user leaves Watch Menu mode.
      */
     private fun chooseTargetController(list: List<MediaController>): MediaController? {
-        val seen = list.map { it.packageName }.filter { it != packageName }.distinct()
-        // During a short session handover keep the last known player list instead of flashing empty.
-        if (seen.isNotEmpty() || targetController == null) MediaMenuState.seenPlayers.value = seen
-        val ignored = MediaMenuConfig.ignoredApps(this)
-        val external = list.filter { it.packageName != packageName && it.packageName !in ignored }
+        val external = list.filter { it.packageName != packageName }
         val preferredPackage = MediaMenuConfig.targetPackage(this).trim()
 
         fun usable(controller: MediaController): Boolean {
@@ -2050,7 +2051,6 @@ class MediaMenuService : Service() {
             lastObservedState = -1
             lastTitle = null
             lastArtist = null
-            MediaMenuState.seenPlayers.value = emptyList()
             AppLogger.log("MediaMenu", "No active external media session. Start playback and check Notification access.")
         }
         MediaMenuState.phoneMusic.value = when {
@@ -2069,19 +2069,19 @@ class MediaMenuService : Service() {
 
     private fun metadataTitle(metadata: MediaMetadata?): String? {
         if (metadata == null) return null
-        return metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
+        // Android specifies DISPLAY_TITLE as the value intended for user-facing display.
+        return metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
             ?: metadata.description?.title?.toString()?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
     }
 
     private fun metadataArtist(metadata: MediaMetadata?): String? {
         if (metadata == null) return null
-        return metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_AUTHOR)?.takeIf { it.isNotBlank() }
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.takeIf { it.isNotBlank() }
-            ?: metadata.description?.subtitle?.toString()?.takeIf { it.isNotBlank() }
+
+        // Use artist-specific metadata only. DISPLAY_SUBTITLE, AUTHOR and ALBUM are
+        // presentation/creator fields and may contain extra text that is not the artist.
+        return metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim()?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun makeTargetCallback() = object : MediaController.Callback() {
@@ -2217,9 +2217,13 @@ class MediaMenuService : Service() {
         }
         val metadata = controller.metadata
         val title = metadataTitle(metadata) ?: MediaMenuState.title.value.takeIf { it.isNotBlank() } ?: "Nothing playing"
-        val artist = metadataArtist(metadata) ?: MediaMenuState.artist.value
+        val artist = metadataArtist(metadata) ?: ""
         val duration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
-        return WatchAppMediaSnapshot(title, artist, isPlaying, position, duration, metadataArtwork(metadata), metadataArtworkUri(metadata))
+        val shareUrl = MusicShareUrl.fromSession(controller.packageName, metadata)
+        return WatchAppMediaSnapshot(
+            title, artist, isPlaying, position, duration, metadataArtwork(metadata), metadataArtworkUri(metadata),
+            shareUrl, controller.packageName
+        )
     }
 
     /** Direct transport/seek actions for the Watch Music page, always targeting the active player. */

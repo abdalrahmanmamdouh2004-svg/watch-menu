@@ -32,8 +32,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MusicNote
@@ -114,6 +115,7 @@ class HomeActivity : ComponentActivity() {
         WatchLink.initialize(applicationContext)
         FmcSharedConnection.setSelected(applicationContext, true)
         MenuStore.init(applicationContext)
+        SavedSongs.init(applicationContext)
         enableEdgeToEdge()
         // The companion bridge is now the permanent core of the app; there is no Watch Menu on/off switch.
         MediaMenuConfig.setAutoStart(this, true)
@@ -164,6 +166,7 @@ sealed interface Screen {
     data object WatchMusic : Screen // WATCHMENU_SCREEN_ROUTES_V1
     data object WatchReplies : Screen
     data object WatchRemote : Screen
+    data object SavedSongs : Screen
     data class Add(val groupId: String?) : Screen
     data class GroupDetail(val id: String) : Screen
 }
@@ -197,8 +200,10 @@ fun AppRoot() {
             Screen.WatchMusic -> WatchMusicScreen(
                 onOpenGroup = { stack.add(Screen.GroupDetail(it)) },
                 onAdd = { stack.add(Screen.Add(null)) },
+                onSavedSongs = { stack.add(Screen.SavedSongs) },
                 onBack = { pop() }
             )
+            Screen.SavedSongs -> SavedSongsScreen(onBack = { pop() })
             Screen.WatchReplies -> WatchRepliesScreen(onBack = { pop() })
             Screen.WatchRemote -> WatchRemoteScreen(onBack = { pop() })
             Screen.Watch -> WatchScreen(onBack = { pop() })
@@ -229,7 +234,7 @@ private fun purposeLabel(t: GroupType) = t.label
 // =================================================================================================
 
 @Composable
-fun WatchMusicScreen(onOpenGroup: (String) -> Unit, onAdd: () -> Unit, onBack: () -> Unit) { // WATCHMENU_MUSIC_PAGE_V1
+fun WatchMusicScreen(onOpenGroup: (String) -> Unit, onAdd: () -> Unit, onSavedSongs: () -> Unit, onBack: () -> Unit) { // WATCHMENU_MUSIC_PAGE_V1
     val context = LocalContext.current
     val groups by MenuStore.groups.collectAsState()
     val running by MediaMenuState.running.collectAsState()
@@ -241,6 +246,7 @@ fun WatchMusicScreen(onOpenGroup: (String) -> Unit, onAdd: () -> Unit, onBack: (
             title = "Watch Music",
             onBack = onBack,
             trailing = {
+                IconButton(onClick = onSavedSongs) { Icon(Icons.Filled.Favorite, "Saved songs", tint = NColors.Text) }
                 IconButton(onClick = onAdd) { Icon(Icons.Filled.Add, "Add group", tint = NColors.Text) }
             }
         )
@@ -540,9 +546,16 @@ fun GroupScreen(groupId: String, onBack: () -> Unit, onAdd: () -> Unit) {
                             },
                             label = "Name"
                         )
+                        // green: this song's / podcast's cover is already saved on the phone (the watch gets it fast)
+                        val coverVersion by CoverStore.version.collectAsState()
+                        val artKey = item.artKey()
+                        val coverReady = remember(coverVersion, artKey) {
+                            (group.type == GroupType.MUSIC || group.type == GroupType.PODCAST) &&
+                                CoverStore.has(context.applicationContext, artKey, CoverStore.WATCH_EDGE)
+                        }
                         Text(
                             displayValue(group.type, item),
-                            style = smallLabel(),
+                            style = smallLabel(if (coverReady) NColors.Green else NColors.Dim),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(start = 4.dp, top = 2.dp)
@@ -628,6 +641,8 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
     var podcastSearch by remember { mutableStateOf("") }
     var askTrim by remember { mutableStateOf(false) }
     var podcastTrim by remember { mutableStateOf(true) }
+    // "youtube" once the user picks it
+    var podcastService by remember { mutableStateOf("") }
 
     fun addUrl() {
         val u = urlInput.trim()
@@ -658,10 +673,16 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
     }
 
     fun finish() {
-        val allEpisodes = podcastFeed?.episodes.orEmpty()
-        val podcastCurrent = allEpisodes.getOrNull(podcastSelectedIndex)
-        val keepFrom = if (podcastTrim) podcastSelectedIndex.coerceAtLeast(0) else 0
-        val keepTo = minOf(allEpisodes.size, podcastSelectedIndex.coerceAtLeast(0) + MediaMenuConfig.podcastLoadCount(context))
+        // Work in time order (oldest first) whichever way the feed was listed, so "before" always means older
+        // and the newer episodes are the ones kept.
+        val raw = podcastFeed?.episodes.orEmpty()
+        val dated = raw.filter { it.publishedAt > 0L }
+        val descending = dated.size >= 2 && dated.first().publishedAt > dated.last().publishedAt
+        val allEpisodes = if (descending) raw.reversed() else raw
+        val selIdx = if (descending) raw.size - 1 - podcastSelectedIndex else podcastSelectedIndex
+        val podcastCurrent = allEpisodes.getOrNull(selIdx)
+        val keepFrom = if (podcastTrim) selIdx.coerceAtLeast(0) else 0
+        val keepTo = minOf(allEpisodes.size, selIdx.coerceAtLeast(0) + MediaMenuConfig.podcastLoadCount(context))
         val podcastEpisodeList = if (podcastCurrent != null) allEpisodes.subList(keepFrom, keepTo) else allEpisodes
         val items = if (type == GroupType.PODCAST && podcastFeed != null && podcastCurrent != null) {
             listOf(
@@ -671,7 +692,7 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
                     episode = podcastCurrent.title,
                     podcastFeedUrl = podcastFeed!!.feedUrl,
                     podcastEpisodes = PodcastFeed.encodeEpisodes(podcastEpisodeList),
-                    podcastIndex = podcastSelectedIndex - keepFrom,
+                    podcastIndex = selIdx - keepFrom,
                     podcastCurrentUrl = podcastCurrent.link.ifBlank { podcastCurrent.audioUrl },
                     podcastPlayerHint = ""
                 )
@@ -693,7 +714,7 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
 
     val canNext = when {
         step == 0 -> true
-        type == GroupType.PODCAST && step == 1 -> podcastInput.isNotBlank() && !podcastBusy
+        type == GroupType.PODCAST && step == 1 -> podcastService.isNotBlank() && podcastInput.isNotBlank() && !podcastBusy
         type == GroupType.PODCAST && step == 2 -> !podcastBusy && (podcastSelectedIndex >= 0 || podcastEpisodeInput.isNotBlank())
         step == 1 -> when (type) {
             GroupType.MUSIC, GroupType.CUSTOM -> drafts.isNotEmpty() || urlInput.isNotBlank()
@@ -775,9 +796,25 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
             type == GroupType.PODCAST && step == 1 -> Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)
             ) {
-                Text("Podcast URL", color = NColors.Text, fontFamily = NType, fontSize = 16.sp)
+                Text("Podcast from", color = NColors.Text, fontFamily = NType, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
-                NField(value = podcastInput, onValueChange = { podcastInput = it }, label = "URL")
+                listOf("youtube" to "YouTube").forEach { (id, label) ->
+                    NCard(
+                        Modifier.padding(bottom = 8.dp).clickable {
+                            if (podcastService != id && !podcastBusy) {
+                                podcastService = id
+                                podcastInput = ""
+                                podcastError = ""
+                            }
+                        }
+                    ) {
+                        Text(label, color = if (podcastService == id) NColors.Text else NColors.Dim, fontFamily = NDot, fontSize = 20.sp)
+                    }
+                }
+                if (podcastService.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    NField(value = podcastInput, onValueChange = { podcastInput = it }, label = "YouTube podcast or playlist link")
+                }
                 if (podcastError.isNotBlank()) {
                     Text(podcastError, color = NColors.Text, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                 }
@@ -790,7 +827,8 @@ fun AddFlowScreen(addToGroupId: String?, onBack: () -> Unit, onDone: (String) ->
                 NField(value = podcastSearch, onValueChange = { podcastSearch = it }, label = "Search")
                 if (feed != null) {
                     Spacer(Modifier.height(10.dp))
-                    val newestFirst = feed.episodes.indices.reversed()
+                    val fd = feed.episodes.filter { it.publishedAt > 0L }
+                    val newestFirst = if (fd.size >= 2 && fd.first().publishedAt > fd.last().publishedAt) feed.episodes.indices.toList() else feed.episodes.indices.reversed()
                     val shownIdx = if (podcastSearch.isBlank()) newestFirst.take(podcastShown)
                     else newestFirst.filter { feed.episodes[it].title.contains(podcastSearch.trim(), ignoreCase = true) }.take(60)
                     LazyColumn(Modifier.weight(1f)) {
@@ -1012,22 +1050,15 @@ fun SeqEditor(title: String, hint: String, text: String, firstMustBeSkip: Boolea
 @Composable
 fun SetupScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var ignored by remember { mutableStateOf(MediaMenuConfig.ignoredApps(context)) }
-    var showPicker by remember { mutableStateOf(false) }
     var page by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     BackHandler(enabled = page != "") { page = "" }
-    val launchable by produceState<List<LaunchableApp>>(emptyList()) {
-        value = withContext(Dispatchers.IO) { AppLauncherHelper.getLaunchableApps(context) }
-    }
-
     androidx.compose.material3.ProvideTextStyle(androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = NType)) {
         Column(Modifier.fillMaxSize()) {
             NPageHeader(
                 title = when (page) {
-                    "ignore" -> "Ignore"
+                    "appearance" -> "Appearance"
 // WATCHMENU_REMOVE_NOTIFICATIONS_SETTING_TITLE
 // WATCHMENU_REMOVE_WEATHER_SETTING_TITLE
-                    "alarms" -> "Alarms"
                     "perm" -> "Permissions"
                     else -> "Settings"
                 },
@@ -1038,91 +1069,20 @@ fun SetupScreen(onBack: () -> Unit) {
                     "" -> {
                         SSection("Phone")
                         SGroup(
-                            { SRow("Ignore", Icons.Filled.Block, onClick = { page = "ignore" }) },
+                            { SRow("Appearance", Icons.Filled.Palette, onClick = { page = "appearance" }) },
 // WATCHMENU_REMOVE_NOTIFICATIONS_SETTING_ROW
 // WATCHMENU_REMOVE_WEATHER_SETTING_ROW
-                            { SRow("Alarms", Icons.Filled.Alarm, onClick = { page = "alarms" }) },
                             { SRow("Permissions", Icons.Filled.Security, onClick = { page = "perm" }) }
                         )
                     }
-                    "ignore" -> {
-                        // Apps that have a media session right now: one tap puts them on the ignore list.
-                        val seen = MediaMenuState.seenPlayers.collectAsState().value.filter { it !in ignored }
-// WATCHMENU_REMOVE_IGNORE_EXPLANATION
-                        if (seen.isNotEmpty()) {
-                            SSection("Playing now")
-                            SGroup(*seen.map { pkg ->
-                                @Composable {
-                                    SRow("Ignore " + (launchable.firstOrNull { it.packageName == pkg }?.label ?: pkg), Icons.Filled.Block, onClick = {
-                                        ignored = ignored + pkg
-                                        MediaMenuConfig.setIgnoredApps(context, ignored)
-                                        MediaMenuService.instance?.reattachObservers()
-                                    }, chevron = false)
-                                }
-                            }.toTypedArray())
-                            SSection("Ignored")
-                        }
-                        val rows = ignored.map { pkg ->
-                            @Composable {
-                                SRow(launchable.firstOrNull { it.packageName == pkg }?.label ?: pkg, onClick = {
-                                    ignored = ignored - pkg
-                                    MediaMenuConfig.setIgnoredApps(context, ignored)
-                                    MediaMenuService.instance?.reattachObservers()
-                                }, chevron = false) { Icon(Icons.Filled.Close, null, tint = NColors.Dim) }
-                            }
-                        }
-                        SGroup(*(rows + @Composable {
-                            SRow("Add", Icons.Filled.Add, onClick = { showPicker = true }, chevron = false)
-                        }).toTypedArray())
-                    }
+                    "appearance" -> AppearancePage()
 // WATCHMENU_REMOVE_NOTIFICATIONS_SETTING_PAGE
 // WATCHMENU_REMOVE_WEATHER_SETTING_PAGE
-                    "alarms" -> AlarmsPage()
                     else -> PermissionRows()
                 }
                 Spacer(Modifier.height(24.dp))
             }
         }
-    }
-
-    if (showPicker) {
-        var q by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = { TextButton(onClick = { showPicker = false }) { Text("Done", color = NColors.Text, fontFamily = NType) } },
-            containerColor = NColors.Card,
-            text = {
-                Column {
-                    NField(value = q, onValueChange = { q = it }, label = "Search or type a package name")
-                    val typed = q.trim()
-                    if (typed.contains('.') && !typed.contains(' ') && launchable.none { it.packageName == typed } && typed !in ignored) {
-                        TextButton(onClick = {
-                            ignored = ignored + typed
-                            MediaMenuConfig.setIgnoredApps(context, ignored)
-                            MediaMenuService.instance?.reattachObservers()
-                            q = ""
-                        }) { Text("Add $typed", color = NColors.Text, fontFamily = NDot) }
-                    }
-                    LazyColumn(Modifier.height(360.dp)) {
-                        items(launchable.filter { it.label.contains(q, ignoreCase = true) }, key = { it.packageName }) { app ->
-                            val on = app.packageName in ignored
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    ignored = if (on) ignored - app.packageName else ignored + app.packageName
-                                    MediaMenuConfig.setIgnoredApps(context, ignored)
-                                    MediaMenuService.instance?.reattachObservers()
-                                },
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(checked = on, onCheckedChange = null, colors = nCheckboxColors())
-                                Spacer(Modifier.width(8.dp))
-                                Text(app.label, color = NColors.Text, fontFamily = NType, fontSize = 14.sp, modifier = Modifier.padding(vertical = 10.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        )
     }
 }
 

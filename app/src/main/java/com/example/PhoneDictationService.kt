@@ -8,20 +8,32 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
-import java.util.Locale
+import java.io.IOException
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
- * Phone-microphone dictation for Watch Replies.
+ * Dictation for Watch Replies, with the WATCH's microphone.
+ * The watch records, compresses (IMA ADPCM, 8 kHz) and sends `r1a` messages; this service decodes them (Adpcm.kt) into
+ * a pipe that Android's SpeechRecognizer reads as its audio source (Android 13+), so the phone's own microphone is not
+ * used. The first `r1m` from the watch starts a session, the second (sent after its last audio) ends it.
  * The service is promoted while HomeActivity is visible, then stays ready in the background.
- * SpeechRecognizer uses the phone's normal microphone; no HFP call or watch-audio routing is involved.
  */
 class PhoneDictationService : Service() {
     companion object {
@@ -38,6 +50,13 @@ class PhoneDictationService : Service() {
             } catch (e: Exception) {
                 AppLogger.logError("VoiceDictation", "start foreground microphone service", e)
             }
+        }
+
+        /** One `r1a` message from the watch: its number and one ADPCM block. */
+        fun audio(seq: Int, block: ByteArray) {
+            val service = active ?: return
+            // same looper as toggle(): the start message always comes before its audio
+            Handler(Looper.getMainLooper()).post { service.onAudio(seq, block) }
         }
 
         /** The service is pre-started from HomeActivity; no background service launch is attempted here. */
@@ -70,34 +89,85 @@ class PhoneDictationService : Service() {
     private var listening = false
     private var stopRequested = false
 
+    // ---- the audio from the watch ----
+    private val main = Handler(Looper.getMainLooper())
+    private var pipeOut: OutputStream? = null
+    private var pipeIn: ParcelFileDescriptor? = null
+    private var writer: ExecutorService? = null
+    private var decoder = Adpcm()
+    private var lastSeq = -1
+    private var lastAudioAt = 0L
+    private var finishing = false
+    private var endedAt = 0L
+    private var rmsMax = -100f
+    private var blocksIn = 0
+    private var bytesOut = 0L
+    /** Audio test: what the watch sent is kept (not recognized), saved as watch_test.wav and played on the phone. */
+    private var test: ByteArrayOutputStream? = null
+    /** Offline English recognizer (VoskEngine) for this session, null when Google's is used. */
+    private var vosk: OfflineSession? = null
+    /** Ends an offline dictation when the user stops talking (Google's recognizer does that by itself). Null: off. */
+    private var silence: SilenceDetector? = null
+
+    /** No audio for this long while the watch should be sending: it is gone (out of range, app closed). */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!listening) return
+            if (!finishing && SystemClock.elapsedRealtime() - lastAudioAt > 4000L) finishAudio()
+            main.postDelayed(this, 1000L)
+        }
+    }
+    /** After the audio ended the recognizer should answer soon; if not, ask it to, then give up. */
+    private val resultTimeout = Runnable {
+        if (!listening) return@Runnable
+        try { recognizer?.stopListening() } catch (_: Exception) { }
+        main.postDelayed(giveUp, 4000L)
+    }
+    private val giveUp = Runnable {
+        if (!listening) return@Runnable
+        try { recognizer?.cancel() } catch (_: Exception) { }
+        endSession()
+        Replies.voiceStatus(0) // nothing was heard: the watch just stops listening, no note in its text box
+    }
+
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            updateNotification("Listening on the phone microphone…")
+            updateNotification("Listening to the watch microphone…")
         }
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBeginningOfSpeech() { AppLogger.log("VoiceDictation", "recognizer heard speech begin") }
+        override fun onRmsChanged(rmsdB: Float) {
+            if (rmsdB > rmsMax) rmsMax = rmsdB
+        }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
+        override fun onEndOfSpeech() { AppLogger.log("VoiceDictation", "recognizer: end of speech (loudest ${"%.1f".format(rmsMax)} dB)") }
         override fun onPartialResults(partialResults: Bundle?) = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
         override fun onResults(results: Bundle?) {
             val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
-            listening = false
+            endSession()
             stopRequested = false
+            AppLogger.log("VoiceDictation", "recognizer result: ${spoken.length} chars")
             updateNotification("Ready — tap the microphone on Watch Replies")
             if (spoken.isNotBlank()) {
                 Replies.voiceStatus(0)
                 Replies.voiceText(spoken)
             } else {
-                Replies.voiceStatus(2)
+                Replies.voiceStatus(0) // nothing recognized: no note in the text box
             }
         }
 
         override fun onError(error: Int) {
-            listening = false
+            AppLogger.log("VoiceDictation", "recognizer error $error")
+            val note = "[err $error, watch blocks $blocksIn, loud ${rmsMax.toInt()}dB]"
+            endSession()
             stopRequested = false
+            if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                Replies.voiceStatus(0) // nothing was said: the watch just stops listening
+                return
+            }
+            Replies.voiceText(note) // shown in the watch's text box: tells what happened, delete it
             updateNotification("Voice input unavailable — check speech services or try again")
             Replies.voiceStatus(2)
             android.os.Handler(mainLooper).postDelayed({
@@ -110,6 +180,10 @@ class PhoneDictationService : Service() {
         super.onCreate()
         active = this
         createNotificationChannel()
+        RepliesIgnoreConfig.loadKeyboards(this)
+        listOf(RepliesIgnoreConfig.kb1, RepliesIgnoreConfig.kb2).forEach {
+            VoskEngine.load(this, when (it) { 0 -> "en-US"; 1 -> "ar-EG"; 2 -> "hi-IN"; else -> return@forEach })
+        }
         promoteToForeground("Ready — tap the microphone on Watch Replies")
     }
 
@@ -119,7 +193,14 @@ class PhoneDictationService : Service() {
     }
 
     private fun toggleFromWatch(languageTag: String) {
-        if (listening) requestStop() else startDictation(languageTag)
+        if (listening) {
+            finishAudio()
+        } else if (SystemClock.elapsedRealtime() - endedAt < 1500L) {
+            // the recognizer already answered (it ends on silence by itself) as the watch sent its stop: not a new start
+            AppLogger.log("VoiceDictation", "stop after the end of the session ignored")
+        } else {
+            startDictation(languageTag)
+        }
     }
 
     private fun startDictation(languageTag: String) {
@@ -133,15 +214,41 @@ class PhoneDictationService : Service() {
             Replies.voiceStatus(2)
             return
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // an audio source for the recognizer exists from Android 13
+            AppLogger.log("VoiceDictation", "Watch microphone dictation needs Android 13 or newer")
+            Replies.voiceStatus(2)
+            return
+        }
+        if (languageTag == "test") { startTest(); return }
+        if (OfflineSessions.ready(this, languageTag)) { startVosk(languageTag); return }
+        VoskEngine.load(this, languageTag) // this time Google; the next one can be offline
+        var read: ParcelFileDescriptor? = null
         try {
+            val pipe = ParcelFileDescriptor.createPipe()
+            val readFd = pipe[0]
+            read = readFd
+            pipeIn = readFd
+            pipeOut = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            writer = Executors.newSingleThreadExecutor()
+            decoder = Adpcm()
+            lastSeq = -1
+            lastAudioAt = SystemClock.elapsedRealtime()
+            finishing = false
+            rmsMax = -100f
+            blocksIn = 0
+            bytesOut = 0L
+            AppLogger.log("VoiceDictation", "start $languageTag, Android ${Build.VERSION.SDK_INT}, recognizer ${SpeechRecognizer.isOnDeviceRecognitionAvailable(this)} on-device")
             val engine = recognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also {
                 it.setRecognitionListener(recognitionListener)
                 recognizer = it
             }
             stopRequested = false
             listening = true
-            updateNotification("Listening on the phone microphone…")
+            updateNotification("Listening to the watch microphone…")
             Replies.voiceStatus(1)
+            WatchLink.setFastLink(true) // a short BLE interval: the audio is about 4 KB/s
+            main.postDelayed(watchdog, 1000L)
             val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 // The watch keyboard selects English or Egyptian Arabic; do not use the phone's global locale.
@@ -150,10 +257,13 @@ class PhoneDictationService : Service() {
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                putAudioSource(this, readFd)
             }
             engine.startListening(request)
+            // NOT closed here: startListening hands the request to the recognizer a moment later, and a closed
+            // descriptor then throws on the main thread. It is closed when the session ends (endSession).
         } catch (e: Exception) {
-            listening = false
+            endSession()
             stopRequested = false
             AppLogger.logError("VoiceDictation", "start speech recognition", e)
             updateNotification("Could not start speech recognition")
@@ -161,20 +271,153 @@ class PhoneDictationService : Service() {
         }
     }
 
-    /** A second tap asks Android to finish the current phrase and return its recognized text. */
-    private fun requestStop() {
-        if (!listening || stopRequested) return
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun putAudioSource(intent: Intent, read: ParcelFileDescriptor) {
+        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
+        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+        intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+    }
+
+    /** One block from the watch (main thread). Audio that arrives outside a session is dropped. */
+    private fun onAudio(seq: Int, block: ByteArray) {
+        if (!listening || finishing) return
+        lastAudioAt = SystemClock.elapsedRealtime()
+        blocksIn++
+        if (blocksIn == 1 || blocksIn % 100 == 0) AppLogger.log("VoiceDictation", "watch audio: $blocksIn blocks, $bytesOut bytes to the recognizer")
+        if (lastSeq >= 0) {
+            // a lost message is silence of its own length, so the words keep their timing
+            val missing = (seq - lastSeq - 1) and 0xFF
+            if (missing in 1..8) repeat(missing) { write(ByteArray(Adpcm.SILENT_BLOCK_BYTES)) }
+        }
+        lastSeq = seq
+        val pcm = decoder.decode(block, 0, block.size)
+        if (pcm.isNotEmpty()) {
+            write(pcm)
+            if (silence?.feed(pcm, vosk?.wordTick() ?: -1) == true) {
+                AppLogger.log("VoiceDictation", "stopped talking: ending the dictation")
+                finishAudio()
+            }
+        }
+    }
+
+    private fun write(pcm: ByteArray) {
+        test?.let { it.write(pcm); return }
+        vosk?.let { r -> writer?.execute { r.accept(pcm) }; return }
+        val out = pipeOut ?: return
+        bytesOut += pcm.size
+        // never on the Bluetooth or main thread: a pipe write waits while the recognizer is not reading
+        writer?.execute {
+            try { out.write(pcm) } catch (_: IOException) { /* the recognizer has finished */ }
+        }
+    }
+
+    /** The watch's second tap (or silence from the watch): the end of the audio. The recognizer then returns the text. */
+    private fun finishAudio() {
+        if (!listening || finishing) return
+        finishing = true
+        AppLogger.log("VoiceDictation", "watch ended the audio: $blocksIn blocks")
+        if (test != null) { finishTest(); return }
+        if (vosk != null) { finishVosk(); return }
         stopRequested = true
         updateNotification("Finishing dictation…")
-        try {
-            recognizer?.stopListening()
-        } catch (e: Exception) {
-            AppLogger.logError("VoiceDictation", "stop speech recognition", e)
-            listening = false
-            stopRequested = false
-            Replies.voiceStatus(2)
-            updateNotification("Ready — tap the microphone on Watch Replies")
+        val out = pipeOut
+        // queued after the last write: closing the pipe is the end of the stream
+        writer?.execute { try { out?.close() } catch (_: IOException) { } }
+        writer?.shutdown()
+        main.postDelayed(resultTimeout, 6000L)
+    }
+
+    private fun startVosk(tag: String) {
+        vosk = OfflineSessions.open(this, tag) ?: return
+        silence = if (VoiceOptions.autoStop(this)) SilenceDetector() else null
+        writer = Executors.newSingleThreadExecutor()
+        decoder = Adpcm()
+        lastSeq = -1
+        lastAudioAt = SystemClock.elapsedRealtime()
+        finishing = false
+        blocksIn = 0
+        stopRequested = false
+        listening = true
+        Replies.voiceStatus(1)
+        WatchLink.setFastLink(true)
+        main.postDelayed(watchdog, 1000L)
+    }
+
+    /** The audio is all in: the offline recognizer's text goes to the watch. */
+    private fun finishVosk() {
+        val r = vosk ?: return
+        vosk = null
+        val w = writer
+        w?.execute {
+            val text = try { r.finish() } catch (_: Throwable) { "" }
+            main.post {
+                endSession()
+                stopRequested = false
+                AppLogger.log("VoiceDictation", "offline result: ${text.length} chars, $blocksIn blocks")
+                Replies.voiceStatus(0)
+                if (text.isNotBlank()) Replies.voiceText(text.replaceFirstChar { it.uppercase() }) // nothing recognized: no note
+            }
         }
+        w?.shutdown()
+    }
+
+    private fun startTest() {
+        decoder = Adpcm()
+        lastSeq = -1
+        lastAudioAt = SystemClock.elapsedRealtime()
+        finishing = false
+        blocksIn = 0
+        test = ByteArrayOutputStream()
+        listening = true
+        Replies.voiceStatus(1)
+        main.postDelayed(watchdog, 1000L)
+    }
+
+    /** Keeps the audio as a WAV file (Android/data/<this app>/files/watch_test.wav) and plays it, so it can be listened to. */
+    private fun finishTest() {
+        val pcm = test?.toByteArray() ?: ByteArray(0)
+        test = null
+        var peak = 0
+        for (i in 0 until pcm.size - 1 step 2) peak = maxOf(peak, kotlin.math.abs(((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt()))
+        AppLogger.log("VoiceDictation", "audio test: $blocksIn blocks, ${pcm.size / 32} ms, loudest sample $peak")
+        endSession()
+        Replies.voiceStatus(0)
+        if (pcm.isEmpty()) return
+        try {
+            val head = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray())
+                .putInt(16).putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+                .put("data".toByteArray()).putInt(pcm.size)
+            java.io.File(getExternalFilesDir(null) ?: filesDir, "watch_test.wav").writeBytes(head.array() + pcm)
+            val track = android.media.AudioTrack.Builder()
+                .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setBufferSizeInBytes(pcm.size).setTransferMode(android.media.AudioTrack.MODE_STATIC).build()
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            main.postDelayed({ try { track.release() } catch (_: Exception) { } }, pcm.size / 32L + 1000L)
+        } catch (e: Exception) {
+            AppLogger.logError("VoiceDictation", "audio test playback", e)
+        }
+    }
+
+    /** Back to ready: nothing running, no pipe, no timers. */
+    private fun endSession() {
+        if (listening) endedAt = SystemClock.elapsedRealtime()
+        listening = false
+        finishing = false
+        silence = null
+        main.removeCallbacks(watchdog)
+        main.removeCallbacks(resultTimeout)
+        main.removeCallbacks(giveUp)
+        try { pipeOut?.close() } catch (_: IOException) { }
+        pipeOut = null
+        try { pipeIn?.close() } catch (_: IOException) { }
+        pipeIn = null
+        writer?.shutdownNow()
+        writer = null
+        if (!Remote.watchOpen.value) WatchLink.setFastLink(false)
     }
 
     private fun createNotificationChannel() {
@@ -211,7 +454,7 @@ class PhoneDictationService : Service() {
     }
 
     override fun onDestroy() {
-        listening = false
+        endSession()
         if (active === this) active = null
         try { recognizer?.cancel() } catch (_: Exception) { }
         recognizer?.destroy()

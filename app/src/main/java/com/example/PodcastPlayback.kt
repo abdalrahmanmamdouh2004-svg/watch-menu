@@ -39,6 +39,37 @@ object PodcastPlayback {
     fun activeItemId(context: Context): String? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ACTIVE_ID, null)
 
+    /** The player moved to another show by itself. */
+    fun setActiveIfChanged(context: Context, itemId: String) {
+        if (activeItemId(context) != itemId) setActive(context, itemId)
+    }
+
+    /**
+     * Turns a saved episode list round if it runs newest first, so Next plays the newer episode. Judged by dates,
+     * then episode numbers, then the order of a freshly loaded list [loaded] (oldest first).
+     */
+    fun ensureOrder(context: Context, itemId: String, loaded: List<PodcastFeed.Episode> = emptyList()) {
+        val item = findItem(itemId) ?: return
+        val saved = PodcastFeed.decodeEpisodes(item.podcastEpisodes)
+        if (saved.size < 2) return
+        val newestFirst = PodcastOrder.byDates(saved.map { it.publishedAt })
+            ?: PodcastOrder.byNumbers(saved.map { it.title })
+            ?: PodcastOrder.falling(saved.mapNotNull { old ->
+                loaded.indexOfFirst { PodcastFeed.sameEpisode(old, it) }.takeIf { it >= 0 }?.toLong()
+            })
+        if (newestFirst != true) return
+        val flipped = PodcastFeed.encodeEpisodes(saved.reversed())
+        val newIndex = (saved.size - 1 - item.podcastIndex).coerceIn(0, saved.size - 1)
+        MenuStore.update(context) { list ->
+            list.map { g ->
+                g.copy(items = g.items.map {
+                    if (it.id == itemId) it.copy(podcastEpisodes = flipped, podcastIndex = newIndex) else it
+                })
+            }
+        }
+        AppLogger.log("Podcast", "${item.name}: the episode list ran newest first, turned it round")
+    }
+
     fun clearActive(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         cancelPending(context, prefs.getString(KEY_PENDING_ID, null))
@@ -56,27 +87,35 @@ object PodcastPlayback {
         }
     }
 
-    private const val DAY_MS = 24L * 60 * 60 * 1000
+    /** Six times a day. */
+    private const val REFRESH_MS = 4L * 60 * 60 * 1000
 
     fun dueForRefresh(context: Context, itemId: String): Boolean =
-        System.currentTimeMillis() - context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("refreshed_$itemId", 0L) > DAY_MS
+        System.currentTimeMillis() - context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("refreshed2_$itemId", 0L) > REFRESH_MS
 
     /** Loads the feed again and adds new episodes after the ones we have. Returns the updated item. */
     suspend fun refresh(context: Context, itemId: String): MenuItem? {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("refreshed_$itemId", System.currentTimeMillis()).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("refreshed2_$itemId", System.currentTimeMillis()).apply()
         var item = findItem(itemId) ?: return null
+        ensureOrder(context, itemId)
+        item = findItem(itemId) ?: return null
         val savedEpisodes = PodcastFeed.decodeEpisodes(item.podcastEpisodes)
         if (item.podcastFeedUrl.isNotBlank()) {
             val loaded = PodcastFeed.load(item.podcastFeedUrl).feed?.episodes.orEmpty()
             // Episodes we already trimmed away must not come back: ignore anything older than the oldest one we keep.
             val oldestKept = savedEpisodes.filter { it.publishedAt > 0L }.minOfOrNull { it.publishedAt } ?: 0L
-            val refreshed = if (oldestKept > 0L) loaded.filter { it.publishedAt <= 0L || it.publishedAt >= oldestKept } else loaded
+            val recent = if (oldestKept > 0L) loaded.filter { it.publishedAt <= 0L || it.publishedAt >= oldestKept } else loaded
+            // loading took a while: work on the item as it is saved now, so a newer position is not overwritten
+            ensureOrder(context, itemId, loaded)
+            item = findItem(itemId) ?: return null
+            val savedNow = PodcastFeed.decodeEpisodes(item.podcastEpisodes)
+            val refreshed = PodcastFeed.fromOldestSaved(savedNow, recent)
             if (refreshed.isNotEmpty()) {
                 val limit = MediaMenuConfig.podcastLoadCount(context)
-                val mergedAll = PodcastFeed.mergeEpisodes(savedEpisodes, refreshed)
+                val mergedAll = PodcastFeed.mergeEpisodes(savedNow, refreshed)
                 val merged = mergedAll.take(maxOf(item.podcastIndex + 1, item.podcastIndex + limit).coerceAtLeast(1))
-                if (merged != savedEpisodes) {
-                    val current = savedEpisodes.getOrNull(item.podcastIndex)
+                if (merged != savedNow) {
+                    val current = savedNow.getOrNull(item.podcastIndex)
                     val currentIndex = if (current == null) item.podcastIndex else merged.indexOfFirst { episode ->
                         (current.guid.isNotBlank() && episode.guid == current.guid) ||
                             (current.link.isNotBlank() && normalizeEpisodeLink(current.link) == normalizeEpisodeLink(episode.link)) ||

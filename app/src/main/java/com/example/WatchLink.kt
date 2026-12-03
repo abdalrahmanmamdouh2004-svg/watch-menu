@@ -125,10 +125,6 @@ object WatchLink {
     private var busy = false
     private var contactsAckTimeout: Runnable? = null
     private var contactsAckCallback: ((Boolean, String) -> Unit)? = null
-    private var alarmsGetTimeout: Runnable? = null
-    private var alarmsGetCallback: ((List<WatchAlarm>?, String) -> Unit)? = null
-    private var alarmsSetTimeout: Runnable? = null
-    private var alarmsSetCallback: ((Boolean, String) -> Unit)? = null
 
     private var musicState = 1
     private var musicTitle = ""
@@ -941,67 +937,6 @@ object WatchLink {
         return true
     }
 
-    /** Read the watch's five native alarm slots (GET 0063/0002, reply 0063/0001). */
-    fun getAlarms(onResult: (List<WatchAlarm>?, String) -> Unit): Boolean {
-        if (!ready) {
-            onResult(null, "Watch is not connected")
-            return false
-        }
-        handler.post {
-            alarmsGetTimeout?.let { handler.removeCallbacks(it) }
-            alarmsGetCallback?.invoke(null, "A newer alarm read replaced this request")
-            alarmsGetCallback = onResult
-            WatchAlarmState.loading.value = true
-            WatchAlarmState.status.value = "Reading"
-            val timeout = Runnable {
-                alarmsGetCallback?.also { callback ->
-                    alarmsGetCallback = null
-                    alarmsGetTimeout = null
-                    WatchAlarmState.loading.value = false
-                    WatchAlarmState.status.value = "No reply from watch"
-                    callback(null, "No reply from watch")
-                }
-            }
-            alarmsGetTimeout = timeout
-            handler.postDelayed(timeout, 8000)
-            sendCmd(0x0063, 0x0002, byteArrayOf(0xA5.toByte()))
-        }
-        return true
-    }
-
-    /** Write all five native alarm slots (SET 0063/0001). */
-    fun setAlarms(alarms: List<WatchAlarm>, onResult: (Boolean, String) -> Unit): Boolean {
-        if (!ready) {
-            onResult(false, "Watch is not connected")
-            return false
-        }
-        val normalized = WatchAlarmCodec.emptySlots().map { empty ->
-            alarms.firstOrNull { it.index == empty.index } ?: empty
-        }
-        val payload = WatchAlarmCodec.encode(normalized)
-        handler.post {
-            alarmsSetTimeout?.let { handler.removeCallbacks(it) }
-            alarmsSetCallback?.invoke(false, "A newer alarm save replaced this request")
-            alarmsSetCallback = onResult
-            WatchAlarmState.saving.value = true
-            WatchAlarmState.status.value = "Saving"
-            val timeout = Runnable {
-                alarmsSetCallback?.also { callback ->
-                    alarmsSetCallback = null
-                    alarmsSetTimeout = null
-                    WatchAlarmState.saving.value = false
-                    WatchAlarmState.status.value = "No save acknowledgement"
-                    callback(false, "The watch did not acknowledge the alarm update")
-                }
-            }
-            alarmsSetTimeout = timeout
-            handler.postDelayed(timeout, 8000)
-            log("TX alarms 0063 0001 ${payload.hx()}")
-            sendCmd(0x0063, 0x0001, payload)
-        }
-        return true
-    }
-
     /** Experimental incoming-caller alert command; this does not answer or route call audio. */
     fun sendIncomingCall(callerName: String, callerNumber: String): Boolean {
         if (!ready || !WatchFeatureSwitches.isEnabled(app, WatchFeature.CALLS)) return false
@@ -1112,8 +1047,6 @@ object WatchLink {
                     // therefore commonly surfaces here as a decrypt/CRC failure rather than
                     // as a decodable AUTH_FAILED frame.
                     if (o == op(0xFFFF, 0xA061)) handleAuthFailed()
-                    // The watch's alarm-save acknowledgement is not a valid encrypted payload.
-                    if (o == op(0x0063, 0x0003)) handler.post { onAlarmAck() }
                     continue
                 }
             }
@@ -1198,18 +1131,6 @@ object WatchLink {
         }
     }
 
-    private fun onAlarmAck() {
-        alarmsSetTimeout?.let { handler.removeCallbacks(it) }
-        alarmsSetTimeout = null
-        alarmsSetCallback?.also { callback ->
-            alarmsSetCallback = null
-            WatchAlarmState.saving.value = false
-            WatchAlarmState.status.value = "Saved"
-            callback(true, "Saved")
-        }
-        log("Watch acknowledged alarm update")
-    }
-
     private fun onFrame(c1: Int, c2: Int, p: ByteArray) {
         val o = op(c1, c2)
         if (c2 != 0xB0A7) log("RX ${hex(c1, 4)} ${hex(c2, 4)} ${if (c1 == 0x0063) p.hx() else p.hx().take(80)}")
@@ -1267,7 +1188,6 @@ object WatchLink {
                     clearContactsFromWatch()
                 }
                 NotificationForwarder.flush()
-                VoiceAlarmRelay.flushVoice(app)
             }
             op(0x0065, 0x0003) -> NotificationForwarder.onAck()
             op(0x00D5, 0x0003) -> {
@@ -1279,32 +1199,6 @@ object WatchLink {
                 }
                 log("Contacts SET acknowledged by watch")
             }
-            op(0x0063, 0x0001) -> {
-                try {
-                    val decoded = WatchAlarmCodec.decode(p)
-                    WatchAlarmState.alarms.value = decoded
-                    WatchAlarmState.status.value = "Loaded"
-                    val callback = alarmsGetCallback
-                    if (callback != null) {
-                        alarmsGetTimeout?.let { handler.removeCallbacks(it) }
-                        alarmsGetTimeout = null
-                        alarmsGetCallback = null
-                        WatchAlarmState.loading.value = false
-                        callback(decoded, "Loaded")
-                    }
-                } catch (e: Exception) {
-                    log("Alarm payload decode failed: ${e.message}")
-                    alarmsGetTimeout?.let { handler.removeCallbacks(it) }
-                    alarmsGetTimeout = null
-                    alarmsGetCallback?.also { callback ->
-                        alarmsGetCallback = null
-                        WatchAlarmState.loading.value = false
-                        WatchAlarmState.status.value = "Invalid alarm data"
-                        callback(null, "Invalid alarm data")
-                    }
-                }
-            }
-            op(0x0063, 0x0003) -> onAlarmAck()
             op(0xFFFF, 0xA061) -> handleAuthFailed()
             op(0xFFFF, 0xB0A5) -> WatchApp.onAck(p)
             op(0xFFFF, 0xB0A6) -> WatchApp.onEvent(p)

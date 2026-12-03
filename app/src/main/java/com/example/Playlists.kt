@@ -12,6 +12,8 @@ import java.net.URL
 object Playlists {
     class Result(val name: String, val items: List<MenuItem>, val error: String? = null)
 
+    private const val ONLY_EPISODES = "That playlist is podcast episodes. Use Add podcast instead."
+
     fun isPlaylist(url: String): Boolean =
         (url.contains("youtube.com") && Regex("""[?&]list=[\w-]+""").containsMatchIn(url) && !url.contains("list=RD")) ||
             (url.contains("open.spotify.com") && Regex("""/(playlist|album)/\w+""").containsMatchIn(url)) ||
@@ -49,7 +51,7 @@ object Playlists {
                 url.contains("apple.com") -> apple(url)
                 else -> Result("", emptyList(), "Not a playlist link")
             }
-            if (r.error == null || r.items.isNotEmpty()) r
+            if (r.error == null || r.error == ONLY_EPISODES || r.items.isNotEmpty()) r
             else Result(r.name, r.items, friendlyError(url))
         } catch (e: Exception) {
             AppLogger.log("Playlists", "fetch failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -179,6 +181,68 @@ object Playlists {
         return null
     }
 
+    data class ResolvedTrack(val title: String, val artist: String, val url: String)
+
+    /** YouTube Music sessions may publish title/artist but no track ID. Resolve the exact song via the Songs filter. */
+    suspend fun resolveYouTubeMusicTrack(title: String, artist: String): ResolvedTrack? = withContext(Dispatchers.IO) {
+        if (title.isBlank()) return@withContext null
+        try {
+            val version = currentYouTubeMusicClientVersion()
+            val context = JSONObject().put("client", JSONObject()
+                .put("clientName", "WEB_REMIX")
+                .put("clientVersion", version)
+                .put("hl", "en")
+                .put("gl", "US"))
+                .put("user", JSONObject())
+            val query = listOf(title, artist).filter { it.isNotBlank() }.joinToString(" ")
+            val body = JSONObject()
+                .put("query", query)
+                .put("params", "EgWKAQIIAWoKEAoQAxAEEAkQBQ==")
+                .put("context", context)
+            val response = postYouTubeMusic(
+                "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                body, version, youtubeMusicVisitorData()
+            ) ?: return@withContext null
+
+            fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+            fun affinity(candidate: String, wanted: String): Int {
+                val c = norm(candidate); val w = norm(wanted)
+                if (c.isBlank() || w.isBlank()) return 0
+                if (c == w) return 100
+                if (w.length >= 5 && c.contains(w)) return 90
+                if (c.length >= 5 && w.contains(c)) return 78
+                val cw = candidate.lowercase().split(Regex("[^\\p{L}\\p{N}]+" )).filter { it.length >= 3 }.toSet()
+                val ww = wanted.lowercase().split(Regex("[^\\p{L}\\p{N}]+" )).filter { it.length >= 3 }.toSet()
+                if (cw.isEmpty() || ww.isEmpty()) return 0
+                return if (cw.intersect(ww).size * 4 >= minOf(cw.size, ww.size) * 3) 65 else 0
+            }
+            data class Candidate(val title: String, val artist: String, val id: String, val score: Int)
+            val rows = ArrayList<JSONObject>()
+            walk(response, "musicResponsiveListItemRenderer", rows)
+            if (rows.isEmpty()) walk(response, "musicTwoRowItemRenderer", rows)
+            val candidates = rows.mapNotNull { row ->
+                val id = findString(row, "videoId").orEmpty()
+                val trackTitle = musicItemTitle(row)
+                val trackArtist = musicItemSubtitle(row)
+                if (id.length != 11 || trackTitle.isBlank()) return@mapNotNull null
+                // Accept reversed session metadata too: some client/player combinations put artist in TITLE.
+                val direct = affinity(trackTitle, title) + affinity(trackArtist, artist)
+                val reversed = affinity(trackTitle, artist) + affinity(trackArtist, title)
+                Candidate(trackTitle, trackArtist, id, maxOf(direct, reversed))
+            }.distinctBy { it.id }
+            val best = candidates.maxByOrNull { it.score } ?: return@withContext null
+            val minimum = if (artist.isBlank()) 85 else 145
+            if (best.score < minimum) {
+                AppLogger.log("SavedSongs", "YTM search match too weak for '$title' / '$artist' (score=${best.score})")
+                return@withContext null
+            }
+            ResolvedTrack(best.title, best.artist, "https://music.youtube.com/watch?v=${best.id}&drli=1")
+        } catch (e: Exception) {
+            AppLogger.log("SavedSongs", "YTM track resolution failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
     private fun currentYouTubeMusicClientVersion(): String {
         val formatter = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).apply {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
@@ -260,7 +324,19 @@ object Playlists {
         val columns = renderer.optJSONArray("flexColumns") ?: return ""
         if (columns.length() < 2) return ""
         val col = columns.optJSONObject(1)
-        return textFromRenderer(col?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"))
+        val full = textFromRenderer(col?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"))
+        return artistOnly(full)
+    }
+
+    /**
+     * YouTube Music's second line is "Artist • Album • 2:51" (search rows start with a type label,
+     * "Song • Artist • Album • 2:51"). Keep only the artist.
+     */
+    private fun artistOnly(line: String): String {
+        val labels = setOf("song", "video", "single", "ep", "album", "playlist", "episode", "podcast")
+        val parts = line.split("•", "·").map { it.trim() }.filter { it.isNotEmpty() }
+        val artist = parts.firstOrNull { it.lowercase() !in labels } ?: return line.trim()
+        return artist
     }
 
     private fun findString(node: Any?, key: String): String? {
@@ -316,17 +392,15 @@ object Playlists {
 
     private fun spotify(url: String): Result {
         val m = Regex("""/(playlist|album)/(\w+)""").find(url) ?: return Result("", emptyList(), "No playlist id")
-        val kind = m.groupValues[1]
-        val id = m.groupValues[2]
-        val html = get("https://open.spotify.com/embed/$kind/$id") ?: return Result("", emptyList(), "Spotify did not answer")
-        val data = json(html, "__NEXT_DATA__") as? JSONObject ?: return Result("", emptyList(), "Could not read the page")
-        val entities = ArrayList<JSONObject>()
-        walk(data, "entity", entities)
-        val e = entities.firstOrNull { it.has("trackList") } ?: return Result("", emptyList(), "No songs found")
+        val page = spotifyPage(m.groupValues[1], m.groupValues[2])
+        val e = page.first ?: return Result("", emptyList(), page.second)
         val name = e.optString("name").ifBlank { e.optString("title") }.ifBlank { "Playlist" }
         val list = e.optJSONArray("trackList") ?: JSONArray()
+        var episodes = 0
         val items = (0 until list.length()).mapNotNull { i ->
             val t = list.optJSONObject(i) ?: return@mapNotNull null
+            // podcast episodes are not songs: they belong in a podcast
+            if (t.optString("uri").contains(":episode:")) { episodes++; return@mapNotNull null }
             val tid = t.optString("uri").substringAfterLast(':')
             val title = t.optString("title")
             val artist = t.optString("subtitle")
@@ -336,7 +410,21 @@ object Playlists {
                 value = "https://open.spotify.com/track/$tid"
             )
         }
-        return if (items.isEmpty()) Result(name, items, "No songs found (private playlist?)") else Result(name, items)
+        return when {
+            items.isNotEmpty() -> Result(name, items)
+            episodes > 0 -> Result(name, items, ONLY_EPISODES)
+            else -> Result(name, items, "No songs found (private playlist?)")
+        }
+    }
+
+    /** The playlist or album object of Spotify's public embed page, or null with the reason. */
+    private fun spotifyPage(kind: String, id: String): Pair<JSONObject?, String> {
+        val html = get("https://open.spotify.com/embed/$kind/$id") ?: return null to "Spotify did not answer"
+        val data = json(html, "__NEXT_DATA__") as? JSONObject ?: return null to "Could not read the page"
+        val entities = ArrayList<JSONObject>()
+        walk(data, "entity", entities)
+        val e = entities.firstOrNull { it.has("trackList") } ?: return null to "Nothing found in that playlist"
+        return e to ""
     }
 
     private fun apple(url: String): Result {

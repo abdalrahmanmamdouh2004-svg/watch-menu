@@ -64,7 +64,6 @@ fun WatchScreen(onBack: () -> Unit) {
     }
 
     val nothingXDetected = nothingXDevices.isNotEmpty() || FmcSharedConnection.isConnected()
-    // Direct mode remains available for the native alarm/legacy commands.
     val connectionPrerequisiteMet = nothingXDetected
     val displayDevices = remember(nothingXDevices) { nothingXDevices.distinctBy { it.second } }
 
@@ -96,7 +95,7 @@ fun WatchScreen(onBack: () -> Unit) {
                     )
                     NButton(
                         "Disconnect",
-                        onClick = { FmcSharedConnection.disconnect() },
+                        onClick = { FmcSharedConnection.autoPaused = true; FmcSharedConnection.disconnect() },
                         enabled = connectionPrerequisiteMet && connected
                     )
                 }
@@ -121,7 +120,7 @@ fun WatchScreen(onBack: () -> Unit) {
                         Spacer(Modifier.height(6.dp))
                         NButton(
                             text = if (connected && savedName == name) "Connected" else "Connect",
-                            onClick = { FmcSharedConnection.connect(context, address, name) },
+                            onClick = { FmcSharedConnection.autoPaused = false; FmcSharedConnection.connect(context, address, name) },
                             enabled = !connected && connectionPrerequisiteMet,
                             primary = name.contains("CMF Watch Pro 2", true)
                         )

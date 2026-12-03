@@ -59,10 +59,6 @@ object PodcastFeed {
             val source = input.trim()
             if (source.isBlank()) return@withContext LoadResult(error = "Enter a podcast link first.")
             var direct = normalizeUrl(source) ?: return@withContext LoadResult(error = "Enter a valid link beginning with https://")
-            // Spotify share links sometimes use spotify.link short URLs. Resolve those redirects
-            // before trying the public oEmbed title and Apple RSS catalogue lookup.
-            if (direct.contains("spotify.link", true)) direct = resolveRedirect(direct) ?: direct
-
             // YouTube podcasts are playlists of videos. Reuse the app's existing public playlist
             // reader so a podcast playlist can be tracked without an API key.
             if (isYouTubePlaylistUrl(direct)) {
@@ -70,8 +66,12 @@ object PodcastFeed {
                 // imported with their full order when the public WEB_REMIX response works.
                 val playlist = Playlists.fetch(direct)
                 if (playlist.items.isNotEmpty()) {
-                    // Podcast playlists list the newest episode first. The app keeps oldest first, so "next" means newer.
-                    val episodes = playlist.items.map { Episode(it.name, it.value) }.reversed()
+                    // The app keeps oldest first, so "next" means newer. Playlists run either way round.
+                    val listed = playlist.items.map { Episode(it.name, it.value) }
+                    val newestFirst = PodcastOrder.byNumbers(listed.map { it.title })
+                        ?: youtubeDatesNewestFirst(direct, listed)
+                        ?: true
+                    val episodes = if (newestFirst) listed.reversed() else listed
                     return@withContext LoadResult(Feed(
                         playlist.name.takeUnless { it.isBlank() || it.contains("youtube", true) || it.equals("playlist", true) }
                             ?: youtubePlaylistTitle(youtubePlaylistId(direct).orEmpty())
@@ -112,10 +112,8 @@ object PodcastFeed {
                 if (result.feed != null) return@withContext result
             }
 
-            // Spotify: recognise the show ID (ignoring ?si= / utm_ share parameters) and read
-            // the episode list from Spotify's public embed page, then fall back to the RSS feed.
-            if (direct.contains("spotify.com", true) || direct.startsWith("spotify:", true)) {
-                return@withContext loadSpotify(direct)
+            if (direct.contains("spotify.", true) || direct.startsWith("spotify:", true)) {
+                return@withContext LoadResult(error = "Spotify isn't supported. Paste a YouTube link.")
             }
 
             val body = fetch(direct) ?: return@withContext LoadResult(
@@ -161,106 +159,33 @@ object PodcastFeed {
         }
     }
 
-    // ---- Spotify ---------------------------------------------------------------------------
+    /** Reads the upload dates of a YouTube playlist (its public feed has some) to see which way round it runs. */
+    private fun youtubeDatesNewestFirst(url: String, listed: List<Episode>): Boolean? = runCatching {
+        val id = youtubePlaylistId(url)?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val feed = loadFeedUrl("https://www.youtube.com/feeds/videos.xml?playlist_id=$id").feed ?: return@runCatching null
+        fun video(e: Episode) = youtubeVideoId(e.link).orEmpty().ifBlank { youtubeVideoId(e.guid).orEmpty() }
+        val dates = feed.episodes.associate { video(it) to it.publishedAt }
+        PodcastOrder.byDates(listed.map { e -> video(e).takeIf { it.isNotBlank() }?.let { dates[it] } ?: 0L })
+    }.getOrNull()
 
-    private fun spotifyShowId(url: String): String? =
-        Regex("""spotify\.com/(?:intl-[a-zA-Z-]+/)?(?:embed/)?show/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
-            ?: Regex("""spotify:show:([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
-
-    private suspend fun loadSpotify(url: String): LoadResult {
-        var link = url
-        if (link.contains("spotify.link", true)) link = resolveRedirect(link) ?: link
-        val id = spotifyShowId(link)
-        if (id == null) {
-            val what = when {
-                link.contains("/episode/", true) -> "That is a single episode link. In Spotify open the podcast's page (tap the show name), tap Share, and paste that link."
-                link.contains("/playlist/", true) || link.contains("/album/", true) || link.contains("/track/", true) ->
-                    "That Spotify link isn't a podcast. Did you copy it from a show's page (open.spotify.com/show/...)?"
-                else -> "Couldn't find a podcast in that Spotify link. Did you copy it from the show's page with Share > Copy link?"
-            }
-            return LoadResult(error = what)
-        }
-        val canonical = "https://open.spotify.com/show/$id"
-
-        // 1) Spotify's public embed page lists the latest episodes of a show.
-        val embed = runCatching { fetch("https://open.spotify.com/embed/show/$id") }.getOrNull()
-        if (embed != null) {
-            val parsed = parseSpotifyEmbed(embed, id)
-            if (parsed != null && parsed.episodes.isNotEmpty()) {
-                AppLogger.log("PodcastFeed", "Spotify show $id: ${parsed.episodes.size} episodes from embed")
-                val title = parsed.title.ifBlank { LinkInfo.title(canonical).orEmpty() }.ifBlank { "Podcast" }
-                return LoadResult(parsed.copy(title = title, feedUrl = canonical))
-            }
-        }
-
-        // 2) Match the show's title against Apple's catalogue and use its RSS feed.
-        val showTitle = LinkInfo.title(canonical)
-        if (!showTitle.isNullOrBlank()) {
-            for (term in titleVariants(showTitle)) {
-                val feedUrl = appleSearchFeedUrl(term) ?: continue
-                val result = loadFeedUrl(feedUrl)
-                if (result.feed != null) return result
-            }
-        }
-        return LoadResult(error = "Couldn't read the episodes of that Spotify show. Is the show public, and did you copy the link from the show's page? You can also paste the podcast's RSS feed link instead.")
+    /**
+     * For lists without dates (playlists): leaves out what comes before the oldest saved episode, so episodes that
+     * were deleted do not come back as new ones. [refreshed] is oldest first.
+     */
+    fun fromOldestSaved(saved: List<Episode>, refreshed: List<Episode>): List<Episode> {
+        if (refreshed.any { it.publishedAt > 0L }) return refreshed
+        val start = refreshed.indexOfFirst { fresh -> saved.any { sameEpisode(it, fresh) } }
+        return if (start > 0) refreshed.drop(start) else refreshed
     }
 
-    private fun titleVariants(title: String): List<String> {
-        val out = linkedSetOf(title.trim())
-        out.add(title.split(Regex("\\s[-\u2013\u2014|:]\\s|:\\s")).first().trim())
-        return out.filter { it.length >= 3 }
+    /** Which episode the player's [title] is: the same title first, only then a similar one; -1 when none. */
+    fun indexOfTitle(episodes: List<Episode>, title: String, similar: (String, String) -> Boolean): Int {
+        // letters of every alphabet count (an Arabic title must not shrink to its episode number)
+        fun key(value: String) = value.lowercase().filter { it.isLetterOrDigit() }
+        val wanted = key(title)
+        val exact = if (wanted.isBlank()) -1 else episodes.indexOfFirst { key(it.title) == wanted }
+        return if (exact >= 0) exact else episodes.indexOfFirst { similar(title, it.title) }
     }
-
-    private fun parseSpotifyEmbed(html: String, showId: String): Feed? {
-        val json = Regex("""<script[^>]*id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
-            .find(html)?.groupValues?.get(1) ?: return null
-        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
-        val episodes = LinkedHashMap<String, Episode>()
-        var showTitle = ""
-        fun walk(node: Any?) {
-            when (node) {
-                is JSONObject -> {
-                    val uri = node.optString("uri")
-                    if (uri.startsWith("spotify:episode:")) {
-                        val epId = uri.substringAfterLast(':')
-                        val title = node.optString("title").ifBlank { node.optString("name") }.trim()
-                        if (title.isNotBlank() && epId !in episodes) {
-                            val date = node.opt("releaseDate").let { d ->
-                                when (d) {
-                                    is JSONObject -> d.optString("isoString")
-                                    is String -> d
-                                    else -> ""
-                                }
-                            }.orEmpty()
-                            episodes[epId] = Episode(title, "https://open.spotify.com/episode/$epId", "", uri, date, parseIsoDate(date))
-                        }
-                    } else if (showTitle.isBlank() && uri == "spotify:show:$showId") {
-                        showTitle = node.optString("title").ifBlank { node.optString("name") }.trim()
-                    }
-                    val keys = node.keys()
-                    while (keys.hasNext()) walk(node.opt(keys.next()))
-                }
-                is JSONArray -> for (i in 0 until node.length()) walk(node.opt(i))
-            }
-        }
-        walk(root)
-        if (episodes.isEmpty()) return null
-        val list = episodes.values.toList()
-        val ordered = if (list.count { it.publishedAt > 0L } >= list.size * 0.75) list.sortedBy { it.publishedAt } else list.reversed()
-        return Feed(showTitle, "https://open.spotify.com/show/$showId", ordered)
-    }
-
-    private fun parseIsoDate(value: String): Long {
-        if (value.isBlank()) return 0L
-        for (pattern in listOf("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd")) {
-            val ms = runCatching {
-                SimpleDateFormat(pattern, Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.parse(value)?.time
-            }.getOrNull()
-            if (ms != null) return ms
-        }
-        return 0L
-    }
-
 
     suspend fun matchEpisode(feed: Feed, episodeUrl: String): MatchResult = withContext(Dispatchers.IO) {
         val wantedUrl = normalizeComparableUrl(episodeUrl)
@@ -315,7 +240,7 @@ object PodcastFeed {
         return merged
     }
 
-    private fun sameEpisode(a: Episode, b: Episode): Boolean {
+    internal fun sameEpisode(a: Episode, b: Episode): Boolean {
         if (a.guid.isNotBlank() && b.guid.isNotBlank() && a.guid.equals(b.guid, true)) return true
         val aUrls = listOf(a.link, a.audioUrl).filter { it.isNotBlank() }.map(::normalizeComparableUrl)
         val bUrls = listOf(b.link, b.audioUrl).filter { it.isNotBlank() }.map(::normalizeComparableUrl)
@@ -361,21 +286,6 @@ object PodcastFeed {
 
     private fun isYouTubePlaylistFeedUrl(url: String): Boolean =
         url.contains("youtube.com/feeds/videos.xml", true) && Regex("""[?&]playlist_id=[A-Za-z0-9_-]+""", RegexOption.IGNORE_CASE).containsMatchIn(url)
-
-    private fun resolveRedirect(value: String): String? = runCatching {
-        val connection = URL(value).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 7_000
-            connection.readTimeout = 7_000
-            connection.instanceFollowRedirects = true
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) WatchMenu/1.0")
-            connection.requestMethod = "GET"
-            connection.responseCode
-            connection.url.toExternalForm()
-        } finally {
-            connection.disconnect()
-        }
-    }.getOrNull()
 
     private fun normalizeUrl(value: String): String? {
         val withScheme = if (value.startsWith("https://", true) || value.startsWith("http://", true)) value else "https://$value"
@@ -434,32 +344,6 @@ object PodcastFeed {
     private fun isPlatformPage(url: String): Boolean =
         url.contains("spotify.com", true) || url.contains("spotify.link", true) ||
             url.contains("youtube.com", true) || url.contains("youtu.be", true) || url.contains("music.apple.com", true)
-
-    private fun appleSearchFeedUrl(showTitle: String): String? {
-        val term = showTitle.trim()
-        if (term.length < 3) return null
-        val json = fetch("https://itunes.apple.com/search?media=podcast&entity=podcast&limit=20&term=${URLEncoder.encode(term, "UTF-8")}")
-            ?: return null
-        val results = runCatching { JSONObject(json).optJSONArray("results") }.getOrNull() ?: return null
-        val wanted = normalizeTitle(term)
-        val candidates = (0 until results.length()).mapNotNull { i ->
-            val result = results.optJSONObject(i) ?: return@mapNotNull null
-            val name = result.optString("collectionName")
-            val feed = result.optString("feedUrl")
-            if (name.isBlank() || feed.isBlank()) null else name to feed
-        }
-        val exact = candidates.firstOrNull { normalizeTitle(it.first) == wanted }
-        if (exact != null) return exact.second
-        // Permit minor punctuation/subtitle variations, but avoid choosing an unrelated show
-        // merely because Apple's search returned it near the top.
-        val close = candidates.firstOrNull {
-            val candidate = normalizeTitle(it.first)
-            candidate.length >= 8 && wanted.length >= 8 &&
-                (candidate.startsWith(wanted) || wanted.startsWith(candidate)) &&
-                minOf(candidate.length, wanted.length).toDouble() / maxOf(candidate.length, wanted.length) >= 0.8
-        }
-        return close?.second
-    }
 
     private fun appleFeedUrl(url: String): String? {
         if (!url.contains("podcasts.apple.com", true)) return null
@@ -555,9 +439,16 @@ object PodcastFeed {
         if (episodes.isEmpty()) return LoadResult(error = "The feed opened, but it didn't contain any readable episodes.")
         // A YouTube playlist feed is already emitted in playlist order. Sorting it by
         // upload date would scramble a custom episode sequence (including older-first shows).
-        val ordered = if (!isYouTubePlaylistFeedUrl(feedUrl) && episodes.count { it.publishedAt > 0L } >= episodes.size * 0.75) {
+        val playlist = isYouTubePlaylistFeedUrl(feedUrl)
+        val ordered = if (!playlist && episodes.count { it.publishedAt > 0L } >= episodes.size * 0.75) {
             episodes.sortedBy { it.publishedAt }
-        } else episodes.reversed()   // undated feeds and playlists come newest first
+        } else {
+            // undated feeds and playlists: numbers, then (playlists) dates, say which way round; else newest first
+            val newestFirst = PodcastOrder.byNumbers(episodes.map { it.title })
+                ?: (if (playlist) PodcastOrder.byDates(episodes.map { it.publishedAt }) else null)
+                ?: true
+            if (newestFirst) episodes.reversed() else episodes
+        }
         return LoadResult(Feed(showTitle.ifBlank { hostName(feedUrl) }, feedUrl, ordered))
     }
 
@@ -590,7 +481,6 @@ object PodcastFeed {
         (u.host.lowercase(Locale.ROOT) + u.path.trimEnd('/') + (u.query?.let { "?$it" } ?: ""))
             .removePrefix("www.")
     }.getOrDefault(value.trim().lowercase(Locale.ROOT).trimEnd('/'))
-
 
     private fun youtubeVideoId(value: String): String? {
         if (!value.contains("youtube.com", true) && !value.contains("youtu.be", true)) return null

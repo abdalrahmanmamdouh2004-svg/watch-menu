@@ -27,6 +27,7 @@ private const val FMC_SYSTEM = 0xFFFF
 private const val FMC_INFO = 0x90A0
 private const val FMC_MSG = 0x90A5
 private const val FMC_PING = 0x90A7
+private const val FMC_PUSH = 0x90A8
 private const val FMC_EVENT = 0xB0A6
 
 private val fmcIv = byteArrayOf(
@@ -213,7 +214,7 @@ internal class FmcKSession private constructor(
     }
 
     /** Read the watch's installed app headers. This is read-only; it does not install, remove or launch anything. */
-    suspend fun listInstalledApps(): List<FmcInstalledPackage> {
+    suspend fun listInstalledApps(onFound: (FmcInstalledPackage) -> Unit = {}): List<FmcInstalledPackage> {
         val stub = request(FMC_INFO, byteArrayOf(0xFE.toByte()))
         val stubStatus = stub.firstOrNull()?.toInt()?.and(0xFF)
             ?: throw IllegalStateException("The watch returned an empty INFO response")
@@ -248,9 +249,37 @@ internal class FmcKSession private constructor(
                 ((header[33].toLong() and 0xFF) shl 8) or
                 ((header[34].toLong() and 0xFF) shl 16) or
                 ((header[35].toLong() and 0xFF) shl 24)
-            if (name.isNotBlank()) found += FmcInstalledPackage(slot, name, version, kind, header[7].toInt() and 0xFF)
+            if (name.isNotBlank()) {
+                val pkg = FmcInstalledPackage(slot, name, version, kind, header[7].toInt() and 0xFF)
+                found += pkg
+                onFound(pkg)
+            }
         }
         return found
+    }
+
+    /** The watch stub's version (1 for a stub that does not answer INFO 0xFE). PUSH needs 8 or later. */
+    suspend fun stubVersion(): Long {
+        val stub = request(FMC_INFO, byteArrayOf(0xFE.toByte()))
+        if (stub.firstOrNull()?.toInt()?.and(0xFF) != 0 || stub.size != 6) return 1L
+        return (stub[1].toLong() and 0xFF) or ((stub[2].toLong() and 0xFF) shl 8) or
+            ((stub[3].toLong() and 0xFF) shl 16) or ((stub[4].toLong() and 0xFF) shl 24)
+    }
+
+    /**
+     * PUSH (0x90A8): writes an app's widget tile record (64 bytes) without the app running.
+     * Returns the status (0 ok, 0x0A written less than 60 s ago, 7 no app in that slot, 1 bad request, 2 I/O error)
+     * and, for 0x0A, how many milliseconds to wait before trying again.
+     */
+    suspend fun pushWidget(slot: Int, record: ByteArray): Pair<Int, Long> {
+        require(record.size == 64) { "A widget record is 64 bytes" }
+        val reply = request(FMC_PUSH, byteArrayOf(slot.toByte(), 0) + record)
+        val status = reply.firstOrNull()?.toInt()?.and(0xFF) ?: 0xFF
+        val wait = if (status == 0x0A && reply.size >= 5)
+            (reply[1].toLong() and 0xFF) or ((reply[2].toLong() and 0xFF) shl 8) or
+                ((reply[3].toLong() and 0xFF) shl 16) or ((reply[4].toLong() and 0xFF) shl 24)
+        else 0L
+        return status to wait
     }
 
     /** Return EVENT's original sequence, originating slot and app payload. */
